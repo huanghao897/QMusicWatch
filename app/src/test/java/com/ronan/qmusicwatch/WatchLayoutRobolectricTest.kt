@@ -6,15 +6,22 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import com.ronan.qmusicwatch.model.UserProfile
 import com.ronan.qmusicwatch.ui.*
+import java.text.SimpleDateFormat
+import java.util.Locale
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -112,6 +119,9 @@ class WatchLayoutRobolectricTest {
             val screen = compose.onRoot().fetchSemanticsNode().boundsInRoot
             val play = compose.onNodeWithContentDescription("暂停").assertIsDisplayed()
             val artwork = compose.onNodeWithContentDescription("当前歌曲封面", useUnmergedTree = true).assertIsDisplayed()
+            val bar = compose.onNode(hasText("歌曲标题") and hasClickAction()).fetchSemanticsNode().boundsInRoot
+            assertEquals("The surface must span the window, not a card inside it", screen.width, bar.width, 1f)
+            assertEquals(screen.bottom, bar.bottom, 1f)
             assertTrue(play.fetchSemanticsNode().boundsInRoot.width >= 39f * density)
             if (round) {
                 assertInsideCircle(play.fetchSemanticsNode().boundsInRoot, screen, "$value 播放按钮")
@@ -138,6 +148,40 @@ class WatchLayoutRobolectricTest {
     @Test
     @Config(qualifiers = "w320dp-h320dp-round-xhdpi")
     fun largerRoundMiniPlayerKeepsItsControlsVisible() = checkMiniPlayer(round = true)
+
+    private fun checkVipDateWithLargeFont() {
+        val text = "2099-11-12 20:07"
+        val time = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).parse(text)!!.time
+        val name = "超级会员（SVIP）"
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 1.8f)) {
+                QMusicWatchTheme("large", true) {
+                    val dimensions = LocalWatchDimensions.current
+                    WatchAccountSummary(
+                        name = "音乐用户",
+                        profile = UserProfile(isVip = true, vipName = name, vipExpireAt = time),
+                        profileLoaded = true,
+                        profileError = null,
+                        modifier = Modifier.padding(start = dimensions.screenPadding, end = dimensions.screenPadding, top = 25.dp),
+                    ) { Box(Modifier.size(42.dp)) }
+                }
+            }
+        }
+        val membership = compose.onNodeWithText(name).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val date = compose.onNodeWithText("到期 $text").assertIsDisplayed()
+        val dateBounds = date.fetchSemanticsNode().boundsInRoot
+        assertTrue("The expiry date must not share the member row's width", dateBounds.width > membership.width)
+        assertTrue(dateBounds.top >= membership.bottom)
+        val layout = mutableListOf<TextLayoutResult>()
+        date.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layout) }
+        assertFalse("The real date and time have to fit without ellipsis", layout.single().hasVisualOverflow)
+    }
+
+    @Test fun squareWatchShowsTheCompleteVipDateWithLargeFont() = checkVipDateWithLargeFont()
+
+    @Test
+    @Config(qualifiers = "w192dp-h192dp-round-xhdpi")
+    fun smallestRoundWatchShowsTheCompleteVipDateWithLargeFont() = checkVipDateWithLargeFont()
 
     @Test
     @Config(qualifiers = "w240dp-h240dp-round-xhdpi")

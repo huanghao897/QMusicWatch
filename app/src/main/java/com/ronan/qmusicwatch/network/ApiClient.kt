@@ -43,6 +43,7 @@ private fun firstUsableQqSongMid(vararg values: String): String =
 
 internal class QqBusinessException(val businessCode: Int, message: String) : IllegalStateException(message)
 internal class QqCredentialExpiredException(message: String) : IllegalStateException(message)
+internal class QqCredentialRetryException : IllegalStateException("登录状态正在同步，请稍后重试")
 internal class QqHttpException(
     val statusCode: Int,
     message: String,
@@ -64,6 +65,7 @@ internal fun isIdempotentQqReadMethod(method: String): Boolean =
 
 internal fun isRecoverableQqReadFailure(error: Throwable): Boolean = when (error) {
     is QqResponseException -> true
+    is QqCredentialRetryException -> true
     is QqHttpException -> error.statusCode == 429 || error.statusCode in 500..599
     is IOException -> true
     else -> false
@@ -920,7 +922,7 @@ class ApiClient(
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (error: Throwable) {
-                    if (error is QqCredentialExpiredException) throw error
+                    if (requiresNewQrLogin(error)) throw error
                     if (firstFailure == null) firstFailure = error
                     AppLog.write("STREAM", "attempt=$module failed ${error.javaClass.simpleName}:${error.message.orEmpty()}")
                     return@attempt
@@ -1321,13 +1323,15 @@ class ApiClient(
         val code = result.int("code")
         AppLog.write("API", "$module/$method code=$code ms=${System.currentTimeMillis() - started}")
         if (shouldRefreshCredential(module, method, code)) {
-            val staleCookie = requestCookie.orEmpty()
-            val refreshed = if (allowCredentialRefresh && staleCookie.isNotBlank()) {
-                refreshCredentialBlocking(staleCookie, MusicCookie.provider(staleCookie, "qq"))
-            } else false
-            if (refreshed) {
+            if (requestCookie.isNullOrBlank()) {
+                if (module == "music.login.LoginServer" && method == "Login") {
+                    throw QqCredentialExpiredException("登录状态已失效，请重新扫码登录一次")
+                }
+                throw QqBusinessException(code, "QQ 音乐未能验证登录状态 ($code)")
+            }
+            if (allowCredentialRefresh && refreshCredentialBlocking(requestCookie, MusicCookie.provider(requestCookie, "qq"))) {
                 val refreshedCookie = cookie()
-                requireSameQqAccount(staleCookie, refreshedCookie)
+                requireSameQqAccount(requestCookie, refreshedCookie)
                 return post(
                     comm = requestCommAfterCredentialRefresh(module),
                     module = module,
@@ -1342,7 +1346,9 @@ class ApiClient(
                     formEncodedJson = formEncodedJson,
                 )
             }
-            throw QqCredentialExpiredException("登录状态已失效，请重新扫码登录一次")
+            // A recently refreshed credential may not be accepted by every endpoint yet.
+            // Suppressing another rotation or exhausting a replay is not a login rejection.
+            throw QqCredentialRetryException()
         }
         if (code == 0 && isLoginCredentialProbe(module, method)) {
             markCredentialVerified(requestCookie.orEmpty())
@@ -1647,9 +1653,8 @@ class ApiClient(
         val musicId = response("musicid", "str_musicid", "uin")
             .ifBlank { firstCookieValue(previous, "qqmusic_uin", "uin", "wxuin").trimStart('o') }
         val musicKey = response("musickey", "musicKey", "music_key")
-            .ifBlank { firstCookieValue(previous, "qqmusic_key", "qm_keyst", "p_lskey") }
-        require(musicId.matches(Regex("\\d{1,24}")) && safeCookieValue(musicKey)) {
-            "QQ 音乐没有返回有效登录凭据"
+        if (!musicId.matches(Regex("\\d{1,24}")) || !safeCookieValue(musicKey)) {
+            throw QqResponseException("QQ 音乐未返回有效的刷新凭据，请稍后重试")
         }
         val pairs = linkedMapOf(
             "login_type" to "2",

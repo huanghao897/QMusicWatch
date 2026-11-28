@@ -447,11 +447,71 @@ class PlaybackSettingsRobolectricTest {
         uiState(vm).value = vm.state.value.copy(
             detail = CollectionDetail("歌单", listOf(song), trackCount = 400), detailDirectoryId = "101",
         )
+        app.playlistSnapshots.save("test-owner", "dir:101", vm.state.value.detail!!)
         val remove = vm.removeFromPlaylist(song, "101")
         awaitCondition { remove.isCompleted }
         remove.join()
         assertEquals(399, vm.state.value.detail!!.trackCount)
         assertTrue(vm.state.value.detail!!.tracks.isEmpty())
+        assertEquals(vm.state.value.detail, app.playlistSnapshots.read("test-owner", "dir:101"))
+    }
+
+    @Test fun anOpenedPlaylistSurvivesAnOfflineRestartAndARefreshFailure() = runBlocking {
+        val playlist = MusicCollection("9988", "收藏歌单", owned = false)
+        responseData = { body ->
+            if (body.contains("CgiGetDiss")) """{"songlist":[{"mid":"${track.id}","name":"Song","singer":[{"name":"Artist"}],"album":{}}],"total_song_num":1}""" else null
+        }
+        val online = viewModel()
+        online.loadDetail("playlist", playlist)
+        awaitCondition { !online.state.value.detailLoading }
+        val original = online.state.value.detail!!
+        assertEquals(listOf(track.id), original.tracks.map(Track::id))
+        assertEquals(original, app.playlistSnapshots.read("test-owner", "diss:9988"))
+        stores.removeAt(stores.lastIndex).clear()
+
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        responseData = { body ->
+            if (body.contains("CgiGetDiss")) {
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                throw java.io.IOException("offline fixture")
+            }
+            null
+        }
+        val offline = viewModel()
+        offline.loadDetail("playlist", playlist)
+        try {
+            awaitCondition { entered.count == 0L }
+            assertEquals("The cached tracks appear before the network request finishes", original, offline.state.value.detail)
+        } finally { release.countDown() }
+        awaitCondition { !offline.state.value.detailLoading }
+        assertEquals("离线歌单", offline.state.value.detailError)
+        assertEquals(original, offline.state.value.detail)
+        assertEquals(original, app.playlistSnapshots.read("test-owner", "diss:9988"))
+
+        responseData = { body -> if (body.contains("CgiGetDiss")) """{"songlist":[]}""" else null }
+        offline.retryDetail()
+        awaitCondition { !offline.state.value.detailLoading }
+        assertNull(offline.state.value.detailError)
+        assertTrue(offline.state.value.detail!!.tracks.isEmpty())
+        assertEquals(offline.state.value.detail, app.playlistSnapshots.read("test-owner", "diss:9988"))
+    }
+
+    @Test fun offlineDetailsDoNotReadAnotherAccountsPlaylistOrTreatAMissAsEmpty() = runBlocking {
+        val entry = MusicCollection("9988", "我的歌单", directoryId = "101", owned = true)
+        app.playlistSnapshots.save("other-owner", "dir:101", CollectionDetail("其他账号的歌单", listOf(track)))
+        responseData = { body ->
+            if (body.contains("CgiGetDiss")) throw java.io.IOException("offline fixture") else null
+        }
+        val vm = viewModel()
+        vm.loadDetail("playlist", entry, editable = true)
+        awaitCondition { !vm.state.value.detailLoading }
+        assertNull(vm.state.value.detail)
+        assertEquals(entry.title, vm.state.value.detailTitle)
+        assertEquals("尚无离线歌单记录，联网打开一次后可查看", vm.state.value.detailError)
+        assertNull(app.playlistSnapshots.read("test-owner", "dir:101"))
+        assertNotNull(app.playlistSnapshots.read("other-owner", "dir:101"))
     }
 
     @Test fun aLateLyricsReloadCannotReplaceTheNewTracksLyrics() = runBlocking {

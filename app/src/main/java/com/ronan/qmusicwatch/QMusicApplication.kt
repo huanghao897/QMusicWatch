@@ -6,6 +6,7 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import com.ronan.qmusicwatch.data.AppDatabase
+import com.ronan.qmusicwatch.data.PlaylistSnapshotStore
 import com.ronan.qmusicwatch.data.SessionVault
 import com.ronan.qmusicwatch.data.SettingsStore
 import com.ronan.qmusicwatch.data.AppLog
@@ -70,6 +71,7 @@ class QMusicApplication : Application(), ImageLoaderFactory {
     lateinit var downloads: DownloadController
     lateinit var playback: PlaybackConnection
     lateinit var settings: SettingsStore
+    internal val playlistSnapshots by lazy { PlaylistSnapshotStore(File(filesDir, "playlist_snapshots")) }
     override fun onCreate() {
         super.onCreate()
         AppLog.init(this)

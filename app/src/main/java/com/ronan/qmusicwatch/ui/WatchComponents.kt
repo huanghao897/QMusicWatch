@@ -348,11 +348,11 @@ fun WatchSelectionDialog(
     val dimensions = LocalWatchDimensions.current
     Dialog(
         onDismissRequest = onDismissRequest,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
         WatchRotaryDialogContent {
             BoxWithConstraints(
-                Modifier.fillMaxSize().background(Color.Black.copy(alpha = .97f)),
+                Modifier.fillMaxSize().background(Color.Black),
             ) {
                 val horizontalInset = if (dimensions.isRound) maxWidth * .12f else dimensions.screenPadding
                 val topInset = if (dimensions.isRound) maxHeight * .12f else 6.dp

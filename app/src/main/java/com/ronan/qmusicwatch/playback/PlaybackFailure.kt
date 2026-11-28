@@ -2,6 +2,7 @@ package com.ronan.qmusicwatch.playback
 
 import androidx.media3.common.PlaybackException
 import androidx.media3.datasource.HttpDataSource
+import com.ronan.qmusicwatch.network.QqCredentialRetryException
 import java.io.IOException
 
 enum class PlaybackFailureType { SESSION_EXPIRED, ENTITLEMENT, REGION, ADDRESS_EXPIRED, NETWORK, API_CHANGED, UNKNOWN }
@@ -41,6 +42,8 @@ internal fun classifyPlaybackFailure(error: Throwable): PlaybackFailure {
         text.contains("自动恢复失败") ->
             PlaybackFailure(PlaybackFailureType.UNKNOWN, PLAYBACK_RECOVERY_EXHAUSTED_MESSAGE)
         status in setOf(401, 403, 404, 410) -> PlaybackFailure(PlaybackFailureType.ADDRESS_EXPIRED, "播放地址已失效", true)
+        chain.any { it is QqCredentialRetryException } ->
+            PlaybackFailure(PlaybackFailureType.NETWORK, "登录状态正在同步，请稍后重试", true)
         text.contains("登录凭据已失效") || text.contains("登录状态已失效") ||
             text.contains("请重新登录") || text.contains("重新扫码") ->
             PlaybackFailure(PlaybackFailureType.SESSION_EXPIRED, "登录状态已失效，请重新扫码登录")

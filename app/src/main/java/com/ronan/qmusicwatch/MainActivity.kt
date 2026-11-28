@@ -312,16 +312,6 @@ internal fun lyricProgressBand(progress: Float, feather: Float = .018f): Pair<Fl
 }
 private fun loginProviderName(provider: String) = if (provider == "wechat") "微信" else "QQ"
 private fun accountLabel(provider: String, accountId: String?) = if (provider == "wechat") "微信账号已绑定" else "QQ号 ${accountId.orEmpty()}"
-private fun vipSummary(profile: UserProfile?, loaded: Boolean, error: String?): String = when {
-    !loaded -> "正在读取会员状态"
-    error != null && profile == null -> error
-    profile?.isVipActive() == true -> buildString {
-        append(profile.vipName.ifBlank { "会员有效" })
-        normalizeEpochSeconds(profile.vipExpireAt)?.let { expiry -> append(" · 到期 "); append(java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.CHINA).format(java.util.Date(expiry * 1000))) }
-    }
-    profile?.isVip == false -> "未检测到会员播放权益"
-    else -> "暂无法确认会员权益，点检查登录重试"
-}
 
 @Composable
 private fun rememberArtworkImageRequest(value: String?, sizePx: Int): ImageRequest? {
@@ -527,11 +517,8 @@ class MainActivity : ComponentActivity() {
     }
     LaunchedEffect(chrome.message) {
         chrome.message?.let { message ->
-            if (message.contains("重新扫码登录") && backStack?.destination?.route != "login") {
-                nav.navigate("login") { launchSingleTop = true }
-            } else {
-                snackbar.showSnackbar(message)
-            }
+            // An operation error must not interrupt local playback or offline browsing.
+            snackbar.showSnackbar(message)
             // Clearing this effect's key while showSnackbar is suspended would
             // cancel the display. Also avoid consuming a newer pending message.
             vm.consumeMessage(message)
@@ -652,7 +639,11 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(Unit) { if (vm.signedIn) vm.loadLibrary() }
                 QueueScreen(queue, queueIndex, queueReversed, pageState, vm) { nav.popBackStack() }
             }
-            composable("detail") { val pageState by vm.state.collectAsStateWithLifecycle(); DetailScreen(pageState.detail, pageState.detailDirectoryId, pageState.detailLoading, pageState.detailError, writablePlaylists(pageState.library?.playlists.orEmpty()), vm) { nav.popBackStack() } }
+            composable("detail") {
+                val pageState by vm.state.collectAsStateWithLifecycle()
+                DetailScreen(pageState.detail, pageState.detailTitle, pageState.detailDirectoryId, pageState.detailLoading,
+                    pageState.detailError, writablePlaylists(pageState.library?.playlists.orEmpty()), vm) { nav.popBackStack() }
+            }
             composable("settings") { SettingsCenter(nav) { nav.popBackStack() } }
             composable("settings/display") { DisplaySettingsScreen(vm, uiSize, lyricSize, lyricOriginal, lyricTranslation, lyricOffset, lyricAnimation, lyricAlignment, pureBlack, lowPowerPlayer) { nav.popBackStack() } }
             composable("settings/playback") {
@@ -663,8 +654,8 @@ class MainActivity : ComponentActivity() {
             composable("settings/network") {
                 val pageState by vm.state.collectAsStateWithLifecycle()
                 NetworkSettingsScreen(vm, dailyCount, pageState, onAnnouncements = { nav.navigate("settings/announcements") }, onRelogin = {
-                    vm.logout()
-                    nav.navigate("login") { popUpTo("home") }
+                    // Keep the saved account until the user completes the new QR sign-in.
+                    nav.navigate("login") { launchSingleTop = true }
                 }) { nav.popBackStack() }
             }
             composable("settings/announcements") { AnnouncementsScreen(chrome.announcements, seenAnnouncements, vm) { nav.popBackStack() } }
@@ -838,33 +829,22 @@ class MainActivity : ComponentActivity() {
                 verticalArrangement = Arrangement.spacedBy(dimensions.itemSpacing),
             ) {
                 item {
-                    Row(Modifier.fillMaxWidth().height(54.dp), verticalAlignment = Alignment.CenterVertically) {
+                    WatchAccountSummary(
+                        name = when {
+                            !state.sessionLoaded -> "正在读取账号…"
+                            vm.signedIn -> state.profile?.displayName?.ifBlank { null } ?: "${loginProviderName(vm.loginProvider)}音乐用户"
+                            else -> "尚未登录"
+                        },
+                        profile = state.profile,
+                        profileLoaded = state.profileLoaded,
+                        profileError = state.profileError,
+                        signedOutHint = if (!state.sessionLoaded) "" else "登录后同步音乐库".takeUnless { vm.signedIn },
+                    ) {
                         AccountAvatar(state.profile?.avatarUrl, vm.loginProvider, vm.accountId, 42.dp)
-                        Spacer(Modifier.width(8.dp))
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
-                            Text(
-                                when {
-                                    !state.sessionLoaded -> "正在读取账号…"
-                                    vm.signedIn -> state.profile?.displayName?.ifBlank { null } ?: "${loginProviderName(vm.loginProvider)}音乐用户"
-                                    else -> "尚未登录"
-                                },
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                if (vm.signedIn) vipSummary(state.profile, state.profileLoaded, state.profileError) else "登录后同步音乐库",
-                                color = if (state.profile?.isVipActive() == true) WatchVip else WatchTextSecondary,
-                                fontSize = 10.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
                     }
                 }
-                if (!vm.signedIn) item { WatchPrimaryButton("扫码登录", Modifier.fillMaxWidth()) { nav.navigate("login") } }
-                else {
+                if (state.sessionLoaded && !vm.signedIn) item { WatchPrimaryButton("扫码登录", Modifier.fillMaxWidth()) { nav.navigate("login") } }
+                if (vm.signedIn) {
                     item {
                         Row(Modifier.fillMaxWidth().height(48.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                             LibraryStat("喜欢", state.library?.liked?.size ?: 0, Icons.Default.Favorite, WatchLike) { nav.navigate(libraryRoute(LibrarySection.Liked)) }
@@ -1780,53 +1760,30 @@ private fun decodeServerQrImage(value: String) = runCatching {
     onMore: () -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
-    Surface(
+    Row(
         modifier = Modifier.width(168.dp).height(40.dp),
-        shape = RoundedCornerShape(20.dp),
-        color = Color.White.copy(alpha = .08f),
-        contentColor = Color.White,
-        tonalElevation = 0.dp,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            Modifier.fillMaxSize(),
-            verticalAlignment = Alignment.CenterVertically,
+        PlayerQuickAction(Icons.AutoMirrored.Filled.QueueMusic, "播放队列", Modifier.weight(1f), onQueue)
+        PlayerActionDivider()
+        Box(
+            Modifier.weight(1f).fillMaxHeight().clickable {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onLike()
+            },
+            contentAlignment = Alignment.Center,
         ) {
-            PlayerQuickAction(
-                Icons.AutoMirrored.Filled.QueueMusic,
-                "播放队列",
-                Modifier.weight(1f),
-                onQueue,
-            )
-            PlayerActionDivider()
-            Box(
-                Modifier.weight(1f).fillMaxHeight().clickable {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onLike()
-                },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    if (liked) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                    if (liked) "取消喜欢" else "喜欢",
-                    Modifier.size(19.dp),
-                    tint = if (liked) WatchLike else Color.White.copy(alpha = .9f),
-                )
-            }
-            PlayerActionDivider()
-            PlayerQuickAction(
-                Icons.AutoMirrored.Filled.VolumeUp,
-                "调节音量",
-                Modifier.weight(1f),
-                onVolume,
-            )
-            PlayerActionDivider()
-            PlayerQuickAction(
-                Icons.Default.MoreVert,
-                "播放选项",
-                Modifier.weight(1f),
-                onMore,
+            Icon(
+                if (liked) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                if (liked) "取消喜欢" else "喜欢",
+                Modifier.size(19.dp),
+                tint = if (liked) WatchLike else Color.White.copy(alpha = .9f),
             )
         }
+        PlayerActionDivider()
+        PlayerQuickAction(Icons.AutoMirrored.Filled.VolumeUp, "调节音量", Modifier.weight(1f), onVolume)
+        PlayerActionDivider()
+        PlayerQuickAction(Icons.Default.MoreVert, "播放选项", Modifier.weight(1f), onMore)
     }
 }
 
@@ -1956,7 +1913,7 @@ private fun decodeServerQrImage(value: String) = runCatching {
     }
 }
 
-@Composable private fun DetailScreen(detail: CollectionDetail?, editableDirectoryId: String?, loading: Boolean, error: String?, playlists: List<MusicCollection>, vm: AppViewModel, onBack: () -> Unit) = WatchLazyColumn(Modifier.fillMaxSize().padding(horizontal = LocalWatchDimensions.current.screenPadding), contentPadding = PaddingValues(bottom = 8.dp)) {
+@Composable private fun DetailScreen(detail: CollectionDetail?, title: String, editableDirectoryId: String?, loading: Boolean, error: String?, playlists: List<MusicCollection>, vm: AppViewModel, onBack: () -> Unit) = WatchLazyColumn(Modifier.fillMaxSize().padding(horizontal = LocalWatchDimensions.current.screenPadding), contentPadding = PaddingValues(bottom = 8.dp)) {
     item {
         Row(
             Modifier.fillMaxWidth()
@@ -1973,7 +1930,7 @@ private fun decodeServerQrImage(value: String) = runCatching {
             )
             Spacer(Modifier.width(7.dp))
             Column(Modifier.weight(1f)) {
-                Text(detail?.title ?: if (loading) "加载中" else "歌单详情", fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(detail?.title ?: title.ifBlank { "歌单详情" }, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (detail != null) Text(collectionCountLabel(detail.trackCount.takeIf { it >= 0 } ?: detail.tracks.size), color = WatchTextSecondary, fontSize = 10.sp)
                 Row {
                     detail?.tracks?.firstOrNull()?.let { first ->
@@ -1984,8 +1941,11 @@ private fun decodeServerQrImage(value: String) = runCatching {
             }
         }
     }
-    if (loading) item { Box(Modifier.fillMaxWidth().padding(top = 48.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 3.dp) } }
-    if (!loading && error != null) item {
+    if (loading && detail == null) item { Box(Modifier.fillMaxWidth().padding(top = 48.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 3.dp) } }
+    if (!loading && error != null && detail != null) item {
+        WatchListRow(error, "显示上次记录 · 点击重试", trailing = { Icon(Icons.Default.Refresh, null, Modifier.size(18.dp)) }, onClick = vm::retryDetail)
+    }
+    if (!loading && error != null && detail == null) item {
         Column(
             Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -2004,7 +1964,7 @@ private fun decodeServerQrImage(value: String) = runCatching {
             )
         }
     }
-    if (!loading && error == null && detail != null && detail.tracks.isEmpty()) item { Text("这个歌单暂时没有可显示的歌曲", Modifier.fillMaxWidth().padding(16.dp), color = Color.Gray, textAlign = TextAlign.Center) }
+    if (!loading && detail != null && detail.tracks.isEmpty()) item { Text("这个歌单暂时没有可显示的歌曲", Modifier.fillMaxWidth().padding(16.dp), color = Color.Gray, textAlign = TextAlign.Center) }
     items(detail?.tracks.orEmpty(), key = { it.id }) { TrackRow(it, vm, playlistId = editableDirectoryId, removeFromPlaylist = editableDirectoryId != null, queue = detail?.tracks.orEmpty(), playlists = playlists) }
 }
 
@@ -2079,30 +2039,19 @@ private fun decodeServerQrImage(value: String) = runCatching {
 
 @Composable private fun SettingsAccountRow(state: AppUiState, vm: AppViewModel) {
     Surface(
-        modifier = Modifier.fillMaxWidth().height(58.dp),
+        modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(29.dp),
         color = WatchSurface,
     ) {
-        Row(Modifier.fillMaxSize().padding(horizontal = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+        WatchAccountSummary(
+            name = state.profile?.displayName?.ifBlank { null } ?: "${loginProviderName(vm.loginProvider)}音乐用户",
+            profile = state.profile,
+            profileLoaded = state.profileLoaded,
+            profileError = state.profileError,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+            accountLabel = accountLabel(vm.loginProvider, vm.accountId),
+        ) {
             AccountAvatar(state.profile?.avatarUrl, vm.loginProvider, vm.accountId, 42.dp)
-            Spacer(Modifier.width(8.dp))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
-                Text(
-                    state.profile?.displayName?.ifBlank { null } ?: "${loginProviderName(vm.loginProvider)}音乐用户",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(accountLabel(vm.loginProvider, vm.accountId), color = WatchTextSecondary, fontSize = 9.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    vipSummary(state.profile, state.profileLoaded, state.profileError),
-                    color = if (state.profile?.isVipActive() == true) WatchVip else WatchTextSecondary,
-                    fontSize = 9.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
         }
     }
 }
@@ -2422,7 +2371,7 @@ private fun formatFileSize(bytes: Long): String = when {
     }
 }
 
-@Composable private fun TrackRow(track: Track, vm: AppViewModel, liked: Boolean = false, playlistId: String? = null, removeFromPlaylist: Boolean = false, queue: List<Track> = listOf(track), playlists: List<MusicCollection> = emptyList()) {
+@Composable internal fun TrackRow(track: Track, vm: AppViewModel, liked: Boolean = false, playlistId: String? = null, removeFromPlaylist: Boolean = false, queue: List<Track> = listOf(track), playlists: List<MusicCollection> = emptyList()) {
     val dimensions = LocalWatchDimensions.current
     val artworkRequest = rememberArtworkImageRequest(track.artworkUrl, 96)
     var menu by remember { mutableStateOf(false) }

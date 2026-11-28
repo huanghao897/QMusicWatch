@@ -5,7 +5,9 @@ import com.ronan.qmusicwatch.model.Track
 import com.ronan.qmusicwatch.network.ApiClient
 import com.ronan.qmusicwatch.network.QqBusinessException
 import com.ronan.qmusicwatch.network.QqCredentialExpiredException
+import com.ronan.qmusicwatch.network.QqCredentialRetryException
 import com.ronan.qmusicwatch.network.QqHttpException
+import com.ronan.qmusicwatch.network.QqResponseException
 import com.ronan.qmusicwatch.network.requireSameQqAccount
 import com.ronan.qmusicwatch.network.requiresNewQrLogin
 import java.io.IOException
@@ -192,6 +194,44 @@ class ApiClientAuthRobolectricTest {
         val session = AtomicReference<String?>(staleCookie)
         val client = api(session) { call -> reply(call, code = if (call.method == "Login") 104401 else 104400) }
         assertThrows(QqCredentialExpiredException::class.java) { runBlocking { client.like(track, true) } }
+    }
+
+    @Test fun recentlyRotatedCookieCanRecoverWithoutAnotherRefreshOrNewLogin() {
+        val session = AtomicReference<String?>(staleCookie)
+        var loginCalls = 0
+        var writeCalls = 0
+        val client = api(session) { call ->
+            if (call.method == "Login") {
+                loginCalls++
+                reply(call, data = refreshedData())
+            } else reply(call, code = if (++writeCalls <= 3) 104400 else 0)
+        }
+        // The first replay under the new key and a second request during the
+        // rotation cooldown are both retryable, not evidence of expired login.
+        repeat(2) {
+            val failure = assertThrows(QqCredentialRetryException::class.java) { runBlocking { client.like(track, true) } }
+            assertFalse(requiresNewQrLogin(failure))
+            assertTrue(session.get()!!.contains("qm_keyst=new-key"))
+        }
+        assertTrue(runBlocking { client.like(track, true).accepted })
+        assertEquals(1, loginCalls)
+        assertEquals(4, writeCalls)
+    }
+
+    @Test fun refreshWithoutAKeyDoesNotPersistOrStartTheRotationCooldown() {
+        val session = AtomicReference<String?>(staleCookie)
+        var refreshCalls = 0
+        val client = api(session) { call ->
+            if (call.method == "Login") {
+                refreshCalls++
+                reply(call, data = if (refreshCalls == 1) JsonObject(emptyMap()) else refreshedData())
+            } else reply(call, code = if (session.get() == staleCookie) 104400 else 0)
+        }
+        val failure = assertThrows(QqResponseException::class.java) { runBlocking { client.like(track, true) } }
+        assertFalse(requiresNewQrLogin(failure))
+        assertEquals(staleCookie, session.get())
+        assertTrue(runBlocking { client.like(track, true).accepted })
+        assertEquals(2, refreshCalls)
     }
 
     @Test fun failedPersistenceDoesNotPretendTheAccountWasRejected() {

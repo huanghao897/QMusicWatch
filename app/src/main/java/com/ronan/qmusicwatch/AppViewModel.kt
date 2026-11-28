@@ -8,6 +8,7 @@ import com.ronan.qmusicwatch.data.mergeRecent
 import com.ronan.qmusicwatch.data.AppLog
 import com.ronan.qmusicwatch.data.SettingsSnapshot
 import com.ronan.qmusicwatch.data.redactDiagnosticMessage
+import com.ronan.qmusicwatch.data.restoreSavedSession
 import com.ronan.qmusicwatch.download.cachedArtworkFile
 import com.ronan.qmusicwatch.download.cachedLyricsFile
 import com.ronan.qmusicwatch.lyrics.LrcParser
@@ -37,6 +38,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.IOException
 import kotlin.math.roundToInt
 
 private const val PLAYBACK_RECOVERY_NOTICE_TIMEOUT_MS = 65_000L
@@ -51,7 +53,7 @@ data class AppUiState(
     val qrStatus: String = "", val qrImageBase64: String = "", val qrMimeType: String = "", val qrExpiresAt: Long = 0,
     val currentTrack: Track? = null, val activeStreamQuality: String = QUALITY_STANDARD,
     val lyrics: List<LyricLine> = emptyList(), val pendingSpeakerTrack: Track? = null, val playbackLoading: Boolean = false,
-    val detail: CollectionDetail? = null, val detailDirectoryId: String? = null,
+    val detail: CollectionDetail? = null, val detailDirectoryId: String? = null, val detailTitle: String = "",
     val detailLoading: Boolean = false, val detailError: String? = null, val playEvent: Long = 0,
     val diagnostic: String? = null, val profile: UserProfile? = null, val profileLoaded: Boolean = false,
     val profileError: String? = null, val offlineSnapshot: Boolean = false,
@@ -236,11 +238,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val restoreGeneration = sessionGeneration
         sessionRestoreJob = viewModelScope.launch(Dispatchers.IO) {
             val startedAt = android.os.SystemClock.elapsedRealtime()
-            val restored = runCatching { graph.vault.load() }
+            val restore = runCatching { restoreSavedSession(graph.vault::restore) }
                 .onFailure { error ->
-                    AppLog.write("PERF", "session_load_error=${error.javaClass.simpleName}")
+                    if (error is CancellationException) throw error
+                    AppLog.write("AUTH", "session_restore_error=${error.cause?.javaClass?.simpleName ?: error.javaClass.simpleName}")
                 }
-                .getOrNull()
+            val restored = restore.getOrNull()
             withContext(Dispatchers.Main.immediate) {
                 // A fast logout can happen before Keystore restoration returns.
                 // Never let that old read resurrect a signed-in session.
@@ -250,7 +253,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 // signedIn/accountId are deliberately lightweight properties rather
                 // than another public Flow.  Emit one state change so the existing
                 // screens redraw when the background restore finishes.
-                _state.update { it.copy(sessionLoaded = true) }
+                _state.update { it.copy(
+                    sessionLoaded = true,
+                    message = if (restore.isFailure) "暂时无法读取已保存的登录，请重新打开应用再试" else it.message,
+                ) }
                 AppLog.write(
                     "PERF",
                     "session_load_ms=${android.os.SystemClock.elapsedRealtime() - startedAt} signed_in=${restored != null}",
@@ -605,11 +611,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             if (!sessionReady.isCompleted) sessionReady.complete(Unit)
             searchJob?.cancel(); searchJob = null
             libraryJob?.cancel(); libraryJob = null
-            detailJob?.cancel(); detailJob = null; queueImportJob?.cancel(); queueImportJob = null
+            detailJob?.cancel(); detailJob = null; detailRequest = null; queueImportJob?.cancel(); queueImportJob = null
             _state.update { s -> s.copy(
                 sessionLoaded = true, currentTrack = null, lyrics = emptyList(), playbackLoading = false,
                 home = null, library = null, libraryLoading = false, libraryError = null, recent = emptyList(), recentLoaded = false, profile = null, profileLoaded = false, profileError = null,
-                detail = null, detailDirectoryId = null, detailLoading = false, detailError = null, offlineSnapshot = false,
+                detail = null, detailDirectoryId = null, detailTitle = "", detailLoading = false, detailError = null, offlineSnapshot = false,
                 pendingSpeakerTrack = null,
                 queueImportTitle = "", queueImportTracks = emptyList(), queueImportLoading = false, searchLoading = false,
                 qrStatus = "登录成功", qrImageBase64 = "", qrMimeType = "", qrExpiresAt = 0, message = "登录成功",
@@ -634,7 +640,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         clearServiceRecovery()
         searchJob?.cancel(); searchJob = null; sessionGeneration++
         qrLoginJob?.cancel(); qrLoginJob = null
-        detailJob?.cancel(); detailJob = null; queueImportJob?.cancel(); queueImportJob = null
+        detailJob?.cancel(); detailJob = null; detailRequest = null; queueImportJob?.cancel(); queueImportJob = null
         libraryJob?.cancel(); libraryJob = null
         graph.playback.stopAndClear(); graph.vault.clear(); currentSession = null
         pendingQueue = null
@@ -650,7 +656,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             home = null, library = null, libraryLoading = false, libraryError = null, recent = emptyList(), recentLoaded = false, profile = null, profileLoaded = false, profileError = null,
             searchTracks = emptyList(), searchCollections = emptyList(), searchCursor = null, searchLoading = false,
             currentTrack = null, lyrics = emptyList(), playbackLoading = false, pendingSpeakerTrack = null,
-            detail = null, detailDirectoryId = null, detailLoading = false, detailError = null,
+            sessionLoaded = true, detail = null, detailDirectoryId = null, detailTitle = "", detailLoading = false, detailError = null,
             queueImportTitle = "", queueImportTracks = emptyList(), queueImportLoading = false,
             qrStatus = "", qrImageBase64 = "", qrMimeType = "", qrExpiresAt = 0,
             offlineSnapshot = false, message = "已退出，离线文件已保留并锁定",
@@ -1153,37 +1159,61 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun loadDetail(type: String, collection: MusicCollection, editable: Boolean = false) {
         detailJob?.cancel()
-        detailRequest = Triple(type, collection, editable)
-        val generation = sessionGeneration
-        _state.update { it.copy(detail = null, detailDirectoryId = null, detailLoading = true, detailError = null) }
+        val request = Triple(type, collection, editable)
+        val samePlaylist = detailRequest == request
+        detailRequest = request
+        val directoryId = collection.directoryId.takeIf { editable }
+        _state.update { it.copy(
+            detail = it.detail.takeIf { samePlaylist }, detailDirectoryId = directoryId,
+            detailTitle = collection.title, detailLoading = true, detailError = null,
+        ) }
         detailJob = viewModelScope.launch {
+            sessionReady.await()
+            val generation = sessionGeneration
+            val owner = accountId
+            val cacheKey = collection.playlistSnapshotKey().takeIf { type == "playlist" }
+            if (owner != null && cacheKey != null && _state.value.detail == null) {
+                val cached = playlistSnapshotIo { graph.playlistSnapshots.read(owner, cacheKey) }
+                if (generation != sessionGeneration) return@launch
+                if (cached != null) _state.update { it.copy(detail = cached) }
+            }
             try {
                 val value = graph.api.collection(type, collection)
-                if (generation == sessionGeneration) _state.update {
-                    it.copy(
-                        detail = value,
-                        detailDirectoryId = collection.directoryId.takeIf { editable },
-                        detailLoading = false,
-                        detailError = null,
-                    )
-                }
+                if (generation != sessionGeneration) return@launch
+                if (owner != null && cacheKey != null) playlistSnapshotIo { graph.playlistSnapshots.save(owner, cacheKey, value) }
+                if (generation == sessionGeneration) _state.update { it.copy(detail = value, detailLoading = false, detailError = null) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (error: Throwable) {
-                if (generation == sessionGeneration) {
-                    _state.update {
-                        it.copy(
-                            detailLoading = false,
-                            detailError = error.message?.takeIf(String::isNotBlank) ?: "歌单读取失败",
-                        )
-                    }
-                    AppLog.write(
-                        "DETAIL",
-                        "${error.javaClass.simpleName}:${error.message.orEmpty()}",
-                    )
-                }
+            } catch (error: Exception) {
+                if (generation != sessionGeneration) return@launch
+                _state.update { state -> state.copy(detailLoading = false, detailError = when {
+                    state.detail != null && error is IOException -> "离线歌单"
+                    state.detail != null && requiresNewQrLogin(error) -> "登录已过期"
+                    state.detail != null -> "歌单刷新失败"
+                    cacheKey != null && error is IOException -> "尚无离线歌单记录，联网打开一次后可查看"
+                    error is IOException -> "网络不可用，请联网重试"
+                    requiresNewQrLogin(error) -> "QQ 音乐登录已过期，请在设置中重新扫码"
+                    else -> error.message?.takeIf(String::isNotBlank) ?: "歌单读取失败"
+                }) }
+                AppLog.write("DETAIL", "load_failed=${error.javaClass.simpleName}")
             }
         }
+    }
+
+    private fun MusicCollection.playlistSnapshotKey(): String? {
+        val identity = qqPlaylistDetailIdentity(this)
+        return when {
+            identity.directoryId > 0 -> "dir:${identity.directoryId}"
+            identity.dissId > 0 -> "diss:${identity.dissId}"
+            else -> null
+        }
+    }
+
+    private suspend fun <T> playlistSnapshotIo(block: suspend () -> T): T? = try {
+        block()
+    } catch (error: IOException) {
+        AppLog.write("DETAIL", "snapshot_io=${error.javaClass.simpleName}")
+        null
     }
     fun retryDetail() {
         detailRequest?.let { (type, collection, editable) ->
@@ -1191,26 +1221,61 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
     fun createPlaylist(title: String) = viewModelScope.launch { if (requirePlaylistWrites()) runCatching { graph.api.createPlaylist(title) }.onSuccess { loadLibrary() }.onFailure(::fail) }
-    fun renamePlaylist(id: String, title: String) = viewModelScope.launch { if (requirePlaylistWrites()) runCatching { graph.api.renamePlaylist(id, title) }.onSuccess { loadLibrary() }.onFailure(::fail) }
-    fun deletePlaylist(id: String) = viewModelScope.launch { if (requirePlaylistWrites()) runCatching { graph.api.deletePlaylist(id) }.onSuccess { loadLibrary() }.onFailure(::fail) }
-    fun addToPlaylist(track: Track, id: String) = viewModelScope.launch { if (requirePlaylistWrites()) runCatching { graph.api.changePlaylistTrack(id, track, true) }.onSuccess { _state.update { it.copy(message = "已加入歌单") }; loadLibrary() }.onFailure(::fail) }
+    fun renamePlaylist(id: String, title: String) = viewModelScope.launch {
+        if (!requirePlaylistWrites()) return@launch
+        val owner = accountId
+        val generation = sessionGeneration
+        runCatching { graph.api.renamePlaylist(id, title) }.onSuccess {
+            if (generation != sessionGeneration) return@onSuccess
+            if (owner != null) playlistSnapshotIo { graph.playlistSnapshots.update(owner, "dir:$id") { it.copy(title = title) } }
+            if (generation == sessionGeneration) loadLibrary()
+        }.onFailure { if (generation == sessionGeneration) fail(it) }
+    }
+    fun deletePlaylist(id: String) = viewModelScope.launch {
+        if (!requirePlaylistWrites()) return@launch
+        val owner = accountId
+        val generation = sessionGeneration
+        runCatching { graph.api.deletePlaylist(id) }.onSuccess {
+            if (generation != sessionGeneration) return@onSuccess
+            if (owner != null) playlistSnapshotIo { graph.playlistSnapshots.delete(owner, "dir:$id") }
+            if (generation == sessionGeneration) loadLibrary()
+        }.onFailure { if (generation == sessionGeneration) fail(it) }
+    }
+    fun addToPlaylist(track: Track, id: String) = viewModelScope.launch {
+        if (!requirePlaylistWrites()) return@launch
+        val owner = accountId
+        val generation = sessionGeneration
+        runCatching { graph.api.changePlaylistTrack(id, track, true) }.onSuccess {
+            if (generation != sessionGeneration) return@onSuccess
+            if (owner != null) playlistSnapshotIo {
+                graph.playlistSnapshots.update(owner, "dir:$id") { detail ->
+                    if (detail.tracks.any { it.id == track.id }) detail else detail.copy(
+                        tracks = detail.tracks + track,
+                        trackCount = if (detail.trackCount < 0) -1 else detail.trackCount + 1,
+                    )
+                }
+            }
+            if (generation == sessionGeneration) {
+                _state.update { it.copy(message = "已加入歌单") }
+                loadLibrary()
+            }
+        }.onFailure { if (generation == sessionGeneration) fail(it) }
+    }
     fun removeFromPlaylist(track: Track, id: String) = viewModelScope.launch {
         if (!requirePlaylistWrites()) return@launch
+        val owner = accountId
         val generation = sessionGeneration
         val sourceDetailRequest = detailRequest
         runCatching { graph.api.changePlaylistTrack(id, track, false) }
             .onSuccess {
                 if (generation != sessionGeneration) return@onSuccess
+                if (owner != null) playlistSnapshotIo {
+                    graph.playlistSnapshots.update(owner, "dir:$id") { it.withoutTrack(track.id) }
+                }
+                if (generation != sessionGeneration) return@onSuccess
                 _state.update { state ->
                     if (detailRequest === sourceDetailRequest && state.detailDirectoryId == id) {
-                        state.copy(message = "已从歌单移除", detail = state.detail?.let { detail ->
-                            val remaining = detail.tracks.filterNot { it.id == track.id }
-                            detail.copy(
-                                tracks = remaining,
-                                trackCount = if (detail.trackCount < 0) -1 else
-                                    (detail.trackCount - (detail.tracks.size - remaining.size)).coerceAtLeast(0),
-                            )
-                        })
+                        state.copy(message = "已从歌单移除", detail = state.detail?.withoutTrack(track.id))
                     } else state.copy(message = "已从歌单移除")
                 }
             }
@@ -1218,6 +1283,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (error is CancellationException) throw error
                 if (generation == sessionGeneration) fail(error)
             }
+    }
+    private fun CollectionDetail.withoutTrack(id: String): CollectionDetail {
+        val remaining = tracks.filterNot { it.id == id }
+        return copy(tracks = remaining, trackCount = if (trackCount < 0) -1 else
+            (trackCount - (tracks.size - remaining.size)).coerceAtLeast(0))
     }
     fun setQuality(value: String) {
         qualitySwitchJob?.cancel()
