@@ -31,3 +31,11 @@
 
 - [x] Keep Android version unchanged for ordinary fixes
 - [x] Publish `0.9.9 (39)` after Ronan explicitly requested a server release
+
+## API compatibility follow-up
+
+- [x] Search, recommendations and history: validate shape, pagination and offline data retention with fixtures.
+- [x] Library: validate independent refresh, write acknowledgement and like read-back.
+- [x] Session and audio: validate near-expiry renewal and distinguish unknown file availability from absence.
+- [x] Run the full test suite, lint and original-signer Release build without publishing an update.
+- [ ] Compare behavior on a physical watch with authorized QQ and WeChat accounts.

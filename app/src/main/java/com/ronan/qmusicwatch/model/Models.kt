@@ -15,7 +15,7 @@ import kotlinx.serialization.Serializable
     val id: String, val title: String, val artworkUrl: String = "", val trackCount: Int = -1,
     val directoryId: String = id, val owned: Boolean? = null,
 )
-@Serializable data class HomeData(val daily: List<Track>, val recommended: List<MusicCollection>)
+@Serializable data class HomeData(val daily: List<Track>, val recommended: List<MusicCollection>, val personalized: Boolean = false)
 @Serializable data class PagedTracks(val items: List<Track>, val nextCursor: String? = null)
 @Serializable data class PagedCollections(val items: List<MusicCollection>, val nextCursor: String? = null)
 @Serializable data class LyricsData(val original: String, val translation: String? = null, val wordSync: String? = null)
@@ -39,7 +39,10 @@ data class QualityResolution(
     val requestedAvailable: Boolean,
     val reason: String = "",
 )
-@Serializable data class LibraryData(val liked: List<Track>, val playlists: List<MusicCollection>)
+@Serializable data class LibraryData(
+    val liked: List<Track>, val playlists: List<MusicCollection>,
+    val knownSections: Set<LibrarySection> = LibrarySection.entries.toSet(),
+)
 @Serializable data class SessionTokens(
     val accessToken: String = "", val refreshToken: String = "", val accountId: String,
     val provider: String = "qq", val upstreamCookie: String? = null,
@@ -76,6 +79,8 @@ internal const val QUALITY_HQ = "hq"
 internal const val QUALITY_SQ = "sq"
 internal const val QUALITY_HI_RES = "hires"
 internal const val QUALITY_LEGACY_UNKNOWN = "legacy_unknown"
+internal const val QUALITY_UNVERIFIED = "unverified"
+internal const val QUALITY_LOW_BITRATE = "low_bitrate"
 
 internal data class AudioQualitySpec(
     val id: String,
@@ -98,15 +103,29 @@ private val audioQualitySpecs = listOf(
 internal fun allAudioQualitySpecs(): List<AudioQualitySpec> = audioQualitySpecs
 internal fun audioQualitySpec(value: String?): AudioQualitySpec =
     audioQualitySpecs.firstOrNull { it.id == normalizeQualityId(value) } ?: audioQualitySpecs.first()
-internal fun qualityLabel(value: String?): String =
-    if (value == QUALITY_LEGACY_UNKNOWN) "旧缓存（音质未知）" else audioQualitySpec(value).label
-internal fun qualityShortLabel(value: String?): String =
-    if (value == QUALITY_LEGACY_UNKNOWN) "旧缓存" else audioQualitySpec(value).shortLabel
-internal fun qualityRank(value: String?): Int = audioQualitySpec(value).rank
-internal fun reportedQualityId(value: String?): String =
-    if (value == QUALITY_LEGACY_UNKNOWN) QUALITY_LEGACY_UNKNOWN else normalizeQualityId(value)
+internal fun qualityLabel(value: String?): String = when (value) {
+    QUALITY_LEGACY_UNKNOWN -> "旧缓存（音质未知）"
+    QUALITY_UNVERIFIED -> "音质未确认"
+    QUALITY_LOW_BITRATE -> "低码率音质"
+    else -> audioQualitySpec(value).label
+}
+internal fun qualityShortLabel(value: String?): String = when (value) {
+    QUALITY_LEGACY_UNKNOWN -> "旧缓存"
+    QUALITY_UNVERIFIED -> "未确认"
+    QUALITY_LOW_BITRATE -> "低码率"
+    else -> audioQualitySpec(value).shortLabel
+}
+internal fun qualityRank(value: String?): Int = when (value) {
+    QUALITY_UNVERIFIED, QUALITY_LEGACY_UNKNOWN -> -2
+    QUALITY_LOW_BITRATE -> -1
+    else -> audioQualitySpec(value).rank
+}
+internal fun reportedQualityId(value: String?): String = when (value) {
+    QUALITY_LEGACY_UNKNOWN, QUALITY_UNVERIFIED, QUALITY_LOW_BITRATE -> value
+    else -> normalizeQualityId(value)
+}
 internal fun qualityFallbackOrder(value: String?): List<String> {
-    val requestedRank = qualityRank(value)
+    val requestedRank = qualityRank(normalizeQualityId(value))
     return audioQualitySpecs.asReversed().filter { it.clientSupported && it.rank <= requestedRank }.map(AudioQualitySpec::id)
 }
 
@@ -165,21 +184,18 @@ internal fun qualityAvailability(
     track: Track?,
     profile: UserProfile?,
     nowMillis: Long = System.currentTimeMillis(),
+    fileAvailability: Map<String, Boolean> = emptyMap(),
 ): List<QualityEntitlement> {
     val account = accountQualityOptions(profile, nowMillis).associateBy { it.id }
-    val supported = if (track == null) {
-        audioQualitySpecs.mapTo(mutableSetOf(), AudioQualitySpec::id)
-    } else {
-        track.qualities.map(::normalizeQualityId).toSet().ifEmpty { setOf(QUALITY_STANDARD) }
-    }
     val vipRequired = track?.requiresVip == true
     return audioQualitySpecs.map { spec ->
         val id = spec.id
         val base = account.getValue(id)
-        val available = id in supported && base.available
+        val absent = fileAvailability[id] == false
+        val available = !absent && base.available
         val reason = when {
-            id !in supported -> "当前歌曲不提供 ${base.label}"
             !base.available -> base.reason.ifBlank { "当前版本不可用" }
+            absent -> "当前歌曲不提供 ${base.label}"
             vipRequired && profile?.isVipActive(nowMillis) != true -> "这首歌将在播放时由 QQ 音乐验证会员权益"
             base.reason.isNotBlank() -> base.reason
             else -> ""

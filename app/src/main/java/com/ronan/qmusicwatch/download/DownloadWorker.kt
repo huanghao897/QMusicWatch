@@ -8,7 +8,9 @@ import com.ronan.qmusicwatch.model.LyricsData
 import com.ronan.qmusicwatch.model.Track
 import com.ronan.qmusicwatch.model.QUALITY_LEGACY_UNKNOWN
 import com.ronan.qmusicwatch.model.QUALITY_STANDARD
+import com.ronan.qmusicwatch.model.QUALITY_UNVERIFIED
 import com.ronan.qmusicwatch.model.normalizeQualityId
+import com.ronan.qmusicwatch.model.reportedQualityId
 import com.ronan.qmusicwatch.network.trustedQMusicImageUrl
 import com.ronan.qmusicwatch.network.trustedQMusicMediaUrl
 import com.ronan.qmusicwatch.network.withQqMusicMediaHeaders
@@ -61,8 +63,8 @@ internal fun parseDownloadContentRange(value: String?): DownloadContentRange? {
 internal fun hasDownloadSpace(availableBytes: Long, remainingDownloadBytes: Long): Boolean =
     availableBytes >= STORAGE_RESERVE_BYTES && (remainingDownloadBytes < 0 || availableBytes - remainingDownloadBytes >= STORAGE_RESERVE_BYTES)
 internal fun canResumePartialDownload(storedQuality: String?, nextQuality: String): Boolean =
-    storedQuality != null && storedQuality != QUALITY_LEGACY_UNKNOWN &&
-        normalizeQualityId(storedQuality) == normalizeQualityId(nextQuality)
+    storedQuality != null && storedQuality !in setOf(QUALITY_LEGACY_UNKNOWN, QUALITY_UNVERIFIED) &&
+        reportedQualityId(storedQuality) == reportedQualityId(nextQuality)
 
 internal fun resetPartialAfterRangeFailure(
     statusCode: Int,
@@ -116,7 +118,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
             val stream = graph.api.stream(track, requestedQuality)
             val streamUrl = trustedQMusicMediaUrl(stream.url)
             if (streamUrl.isBlank()) error("download QQ Music URL rejected")
-            val issuedQuality = normalizeQualityId(stream.quality)
+            val issuedQuality = reportedQualityId(stream.quality)
             val current = db.downloads().find(id, owner)
             if (part.exists() && !canResumePartialDownload(current?.quality, issuedQuality)) part.delete()
             current?.copy(

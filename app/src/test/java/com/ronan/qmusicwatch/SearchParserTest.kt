@@ -2,7 +2,13 @@ package com.ronan.qmusicwatch
 
 import com.ronan.qmusicwatch.network.parseSearchTrack
 import com.ronan.qmusicwatch.network.isUsableQqSongMid
-import com.ronan.qmusicwatch.network.nextSearchCursor
+import com.ronan.qmusicwatch.network.QqBusinessException
+import com.ronan.qmusicwatch.network.QqResponseException
+import com.ronan.qmusicwatch.network.QqSearchCursor
+import com.ronan.qmusicwatch.network.QqSearchKind
+import com.ronan.qmusicwatch.network.QqSearchSource
+import com.ronan.qmusicwatch.network.parseQqSearchCollection
+import com.ronan.qmusicwatch.network.parseQqSearchPage
 import com.ronan.qmusicwatch.network.normalizeHttpsUrl
 import com.ronan.qmusicwatch.network.qqStreamFileName
 import com.ronan.qmusicwatch.network.inferQqStreamQuality
@@ -11,16 +17,61 @@ import com.ronan.qmusicwatch.model.QUALITY_HI_RES
 import com.ronan.qmusicwatch.model.QUALITY_HQ
 import com.ronan.qmusicwatch.model.QUALITY_SQ
 import com.ronan.qmusicwatch.model.QUALITY_STANDARD
+import com.ronan.qmusicwatch.model.QUALITY_LOW_BITRATE
+import com.ronan.qmusicwatch.model.QUALITY_UNVERIFIED
 import com.ronan.qmusicwatch.model.StreamData
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class SearchParserTest {
+    private fun json(value: String) = Json.parseToJsonElement(value).jsonObject
+
     @Test fun paginationUsesRawPageSizeInsteadOfSuccessfullyParsedCount() {
-        assertEquals("3", nextSearchCursor(page = 2, rawItemCount = 20))
-        assertEquals(null, nextSearchCursor(page = 2, rawItemCount = 19))
+        val cursor = QqSearchCursor(QqSearchSource.Web, 2)
+        fun page(count: Int) = parseQqSearchPage(
+            json("""{"song":{"list":[${List(count) { "{}" }.joinToString(",")}]}}"""), QqSearchKind.Track, cursor,
+        )
+        assertEquals("Web:3", page(20).nextCursor)
+        assertEquals(null, page(19).nextCursor)
+    }
+
+    @Test fun liteSearchUsesOnlyTheRequestedBucketAndServerNextPage() {
+        for (kind in QqSearchKind.entries) {
+            val page = parseQqSearchPage(json("""{"body":{"${kind.modernKey}":[{}]},"meta":{"nextpage":4,"sum":1}}"""),
+                kind, QqSearchCursor(QqSearchSource.Lite, 1))
+            assertEquals(1, page.items.size)
+            assertEquals(QqSearchCursor(QqSearchSource.Lite, 4), QqSearchCursor.decode(page.nextCursor!!))
+        }
+    }
+
+    @Test fun missingOrRejectedResultsAreNotAnExplicitEmptyPage() {
+        val cursor = QqSearchCursor(QqSearchSource.Lite, 1)
+        fun parse(body: String) = parseQqSearchPage(json(body), QqSearchKind.Playlist, cursor)
+        assertEquals(null, parse("""{"body":{"item_songlist":[]},"meta":{"nextpage":-1}}""").nextCursor)
+        assertThrows(QqResponseException::class.java) { parse("""{"body":{"item_song":[]},"meta":{"nextpage":-1}}""") }
+        assertThrows(QqResponseException::class.java) { parse("""{"body":{"item_songlist":{}},"meta":{"nextpage":-1}}""") }
+        assertThrows(QqBusinessException::class.java) { parse("""{"code":2001,"body":{"item_songlist":[]}}""") }
+        assertThrows(QqResponseException::class.java) { parse("""{"body":{"item_songlist":[]},"meta":{"nextpage":2}}""") }
+    }
+
+    @Test fun legacyTotalCanContinueAShortPageAndModernMetadataCanEndAFullPage() {
+        val web = parseQqSearchPage(json("""{"album":{"list":[{}],"totalnum":90}}"""), QqSearchKind.Album,
+            QqSearchCursor(QqSearchSource.Web, 2))
+        assertEquals("Web:3", web.nextCursor)
+        val lite = parseQqSearchPage(json("""{"body":{"item_album":[${List(20) { "{}" }.joinToString(",")}]},"meta":{"nextpage":-1,"sum":200}}"""),
+            QqSearchKind.Album, QqSearchCursor(QqSearchSource.Lite, 1))
+        assertEquals(null, lite.nextCursor)
+    }
+
+    @Test fun collectionResultsKeepTheCorrectIdentifierAndUnknownCount() {
+        assertEquals("artist-mid", parseQqSearchCollection(QqSearchKind.Artist,
+            json("""{"singerMid":"artist-mid","singerName":"Singer","id":42}"""))?.id)
+        assertEquals(-1, parseQqSearchCollection(QqSearchKind.Album, json("""{"mid":"album-mid","title":"Album"}"""))?.trackCount)
+        assertEquals("12345", parseQqSearchCollection(QqSearchKind.Playlist,
+            json("""{"tid":12345,"dirId":202,"title":"Playlist"}"""))?.id)
     }
 
     @Test fun onlyOfficialTencentArtworkUrlsAreAccepted() {
@@ -76,11 +127,12 @@ class SearchParserTest {
     }
 
     @Test fun returnedFileNameWinsOverTheRequestedQualityLabel() {
-        assertEquals(QUALITY_STANDARD, inferQqStreamQuality("C400media-mid.m4a?vkey=x", "purl"))
+        assertEquals(QUALITY_LOW_BITRATE, inferQqStreamQuality("C400media-mid.m4a?vkey=x", "purl"))
         assertEquals(QUALITY_HQ, inferQqStreamQuality("M800media-mid.mp3?vkey=x", "purl"))
         assertEquals(QUALITY_SQ, inferQqStreamQuality("F000media-mid.flac?vkey=x", "purl"))
         assertEquals(QUALITY_STANDARD, inferQqStreamQuality("https://cdn.example/audio", "opi128kurl"))
-        assertEquals(QUALITY_STANDARD, inferQqStreamQuality("https://cdn.example/opaque", "purl"))
+        assertEquals(QUALITY_UNVERIFIED, inferQqStreamQuality("https://cdn.example/opaque?filename=F000media.flac", "purl"))
+        assertEquals(QUALITY_UNVERIFIED, inferQqStreamQuality("https://cdn.example/F000media/opaque", "purl"))
     }
 
     @Test fun laterLowerTierResponseCannotReplaceAWorkingHigherTierFallback() {

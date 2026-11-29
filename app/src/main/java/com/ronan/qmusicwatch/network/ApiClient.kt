@@ -10,7 +10,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -18,8 +20,10 @@ import kotlinx.serialization.json.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.security.SecureRandom
@@ -59,6 +63,8 @@ internal fun isIdempotentQqReadMethod(method: String): Boolean =
         method.startsWith("CgiGet") ||
         method.startsWith("UrlGet") ||
         method.startsWith("DoSearch") ||
+        method == "IsSongFanByMid" ||
+        method == "uniform_get_Dissinfo" ||
         method.startsWith("get_") ||
         method.startsWith("query", ignoreCase = true) ||
         method == "vip_login_base"
@@ -197,17 +203,8 @@ internal fun requireSameQqAccount(expectedCookie: String, currentCookie: String?
     }
 }
 
-private fun JsonObject.hasPositiveNumber(vararg names: String): Boolean = names.any { name ->
-    (this[name] as? JsonPrimitive)?.longOrNull?.let { it > 0 } == true
-}
-
-internal fun parseQqQualityIds(item: JsonObject, file: JsonObject = item["file"] as? JsonObject ?: JsonObject(emptyMap())): List<String> =
-    buildList {
-        if (item.hasPositiveNumber("size128", "size_128mp3") || file.hasPositiveNumber("size128", "size_128mp3")) add(QUALITY_STANDARD)
-        if (item.hasPositiveNumber("size320", "size_320mp3") || file.hasPositiveNumber("size320", "size_320mp3")) add(QUALITY_HQ)
-        if (item.hasPositiveNumber("sizeflac", "size_flac") || file.hasPositiveNumber("sizeflac", "size_flac")) add(QUALITY_SQ)
-        if (item.hasPositiveNumber("sizehires", "size_hires") || file.hasPositiveNumber("sizehires", "size_hires")) add(QUALITY_HI_RES)
-    }.ifEmpty { listOf(QUALITY_STANDARD) }
+internal fun parseQqQualityIds(item: JsonObject): List<String> =
+    qqTrackQualityFiles(item).filterValues { it }.keys.toList().ifEmpty { listOf(QUALITY_STANDARD) }
 
 internal fun qqStreamFileName(quality: String, mediaMid: String): String {
     require(mediaMid.isNotBlank()) { "歌曲缺少媒体标识" }
@@ -223,12 +220,15 @@ internal fun qqStreamFileName(quality: String, mediaMid: String): String {
 internal data class QqStreamPath(val value: String, val sourceKey: String)
 
 internal fun inferQqStreamQuality(path: String, sourceKey: String): String {
-    val upper = path.uppercase()
+    val filename = path.substringBefore('?').substringBefore('#').substringAfterLast('/').uppercase()
     return when {
-        "F000" in upper -> QUALITY_SQ
-        "M800" in upper -> QUALITY_HQ
-        "M500" in upper || "C400" in upper || sourceKey in setOf("opi128kurl", "opi96kurl") -> QUALITY_STANDARD
-        else -> QUALITY_STANDARD
+        filename.startsWith("F000") && filename.endsWith(".FLAC") -> QUALITY_SQ
+        filename.startsWith("M800") && filename.endsWith(".MP3") -> QUALITY_HQ
+        filename.startsWith("M500") && filename.endsWith(".MP3") -> QUALITY_STANDARD
+        filename.startsWith("C400") && filename.endsWith(".M4A") -> QUALITY_LOW_BITRATE
+        sourceKey == "opi128kurl" -> QUALITY_STANDARD
+        sourceKey == "opi96kurl" -> QUALITY_LOW_BITRATE
+        else -> QUALITY_UNVERIFIED
     }
 }
 
@@ -261,7 +261,7 @@ internal fun normalizeLibraryData(value: LibraryData): LibraryData =
     )
 
 private fun playlistIdentityKey(value: MusicCollection): String? =
-    value.directoryId.trim().takeIf(String::isNotBlank)?.let { "directory:$it" }
+    value.directoryId.trim().takeIf(String::isNotBlank)?.let { "directory:${value.owned != false}:$it" }
         ?: value.id.trim().takeIf(String::isNotBlank)?.let { "id:$it" }
 
 private fun deduplicatePlaylists(values: List<MusicCollection>): List<MusicCollection> {
@@ -605,25 +605,25 @@ private fun parseSearchTrackItem(item: JsonObject): Track? {
     fun number(name: String) = (item[name] as? JsonPrimitive)?.longOrNull ?: 0
     val file = item["file"] as? JsonObject ?: JsonObject(emptyMap())
     fun fileText(name: String) = (file[name] as? JsonPrimitive)?.contentOrNull.orEmpty()
-    fun fileNumber(name: String) = (file[name] as? JsonPrimitive)?.longOrNull ?: 0
     val mid = firstUsableQqSongMid(text("songmid"), text("mid"), text("song_mid"))
-    val title = text("songname").ifBlank { text("title") }
+    val title = text("songname").ifBlank { text("title") }.ifBlank { text("name") }
     if (!isUsableQqSongMid(mid) || title.isBlank()) return null
     val pay = item["pay"] as? JsonObject ?: JsonObject(emptyMap())
     fun pay(name: String) = (pay[name] as? JsonPrimitive)?.intOrNull ?: 0
     val album = item["album"] as? JsonObject ?: JsonObject(emptyMap())
     val albumMid = text("albummid").ifBlank { (album["mid"] as? JsonPrimitive)?.contentOrNull.orEmpty() }
     val albumName = text("albumname").ifBlank { (album["title"] as? JsonPrimitive)?.contentOrNull.orEmpty() }.ifBlank { (album["name"] as? JsonPrimitive)?.contentOrNull.orEmpty() }
-    return Track(mid, title, (item["singer"] as? JsonArray).orEmpty().mapNotNull { ((it as? JsonObject)?.get("name") as? JsonPrimitive)?.contentOrNull }, albumName, qmusicAlbumArtworkUrl(albumMid).ifBlank { qmusicSongArtworkUrl(mid) }, true, parseQqQualityIds(item, file), numericId = number("songid").takeIf { it > 0 } ?: number("id"), mediaMid = fileText("media_mid"), songType = number("type").toInt(), requiresVip = text("isonly") == "1" || pay("payplay") != 0 || pay("pay_play") != 0)
+    return Track(mid, title, (item["singer"] as? JsonArray).orEmpty().mapNotNull { ((it as? JsonObject)?.get("name") as? JsonPrimitive)?.contentOrNull }, albumName, qmusicAlbumArtworkUrl(albumMid).ifBlank { qmusicSongArtworkUrl(mid) }, true, parseQqQualityIds(item), numericId = number("songid").takeIf { it > 0 } ?: number("id"), mediaMid = fileText("media_mid"), songType = number("type").toInt(), requiresVip = text("isonly") == "1" || pay("payplay") != 0 || pay("pay_play") != 0)
 }
 
 internal fun parseSearchTrack(item: JsonObject): Track? =
-    parseSearchTrackItem(item) ?: (item["grp"] as? JsonArray)
+    parseSearchTrackItem(item)
+        ?: listOf("track", "track_info", "songInfo", "musicData").firstNotNullOfOrNull { key ->
+            (item[key] as? JsonObject)?.let(::parseSearchTrackItem)
+        }
+        ?: (item["grp"] as? JsonArray)
         .orEmpty()
         .firstNotNullOfOrNull { (it as? JsonObject)?.let(::parseSearchTrackItem) }
-
-internal fun nextSearchCursor(page: Int, rawItemCount: Int, pageSize: Int = 20): String? =
-    (page + 1).toString().takeIf { rawItemCount >= pageSize }
 
 internal fun playlistDirectoryNumber(value: String): Long =
     value.toLongOrNull()?.takeIf { it > 0 } ?: throw IllegalArgumentException("歌单目录标识无效")
@@ -697,10 +697,19 @@ internal fun qqFavoriteComm(accountId: String): JsonObject = buildJsonObject {
     put("uin", accountId)
 }
 
-internal fun qqWriteBusinessCode(data: JsonObject): Int? =
-    sequenceOf("retCode", "retcode")
-        .mapNotNull { name -> data[name]?.jsonPrimitive?.intOrNull }
-        .firstOrNull()
+internal fun qqWriteBusinessCode(data: JsonObject): Int? {
+    val value = data["retCode"] ?: data["retcode"] ?: return null
+    return (value as? JsonPrimitive)?.intOrNull ?: throw QqResponseException("QQ 音乐返回的修改结果无效")
+}
+
+internal fun requirePlaylistWriteAccepted(data: JsonObject, directory: Long? = null) {
+    val code = qqWriteBusinessCode(data) ?: throw QqResponseException("QQ 音乐未确认修改，请刷新歌单查看")
+    if (code != 0) throw QqBusinessException(code, "QQ 音乐没有保存这次修改 ($code)")
+    val echoedId = (data["result"] as? JsonObject)?.get("dirId")
+    if (directory != null && echoedId != null && (echoedId as? JsonPrimitive)?.longOrNull !in setOf(0L, directory)) {
+        throw QqResponseException("QQ 音乐未确认目标歌单，请刷新查看")
+    }
+}
 
 internal fun qqMusicuPayload(
     comm: JsonObject,
@@ -743,6 +752,8 @@ class ApiClient(
     @Volatile private var credentialVerifiedUntil = 0L
     @Volatile private var recentlyRefreshedCookie = ""
     @Volatile private var recentlyRefreshedAt = 0L
+    private var lastProactiveAttemptCookie = ""
+    private var lastProactiveAttemptAt = 0L
 
     private val guid = saved("guid") { (random.nextLong().ushr(1) % 10_000_000_000L).toString() }
     private val refreshWid = saved("refresh_wid") { random.nextLong().ushr(1).toString() }
@@ -757,76 +768,103 @@ class ApiClient(
         refreshCredentialBlocking(staleCookie, provider)
     }
 
+    internal suspend fun renewCredentialIfNeeded(provider: String): Boolean = withContext(Dispatchers.IO) {
+        val stale = cookie()?.takeIf(String::isNotBlank) ?: return@withContext false
+        try {
+            refreshCredentialBlocking(stale, MusicCookie.provider(stale, provider), proactive = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            AppLog.write("AUTH", "background renewal unavailable ${error.javaClass.simpleName}")
+            false
+        }
+    }
+
     suspend fun home(): HomeData = withContext(Dispatchers.IO) {
-        coroutineScope {
-            val personalizedTask = async {
-                if (cookie().isNullOrBlank()) emptyList() else runCatching {
-                    api(
-                        "music.radioProxy.MbTrackRadioSvr", "get_radio_track",
-                        obj("id" to 99, "num" to 20, "from" to 0, "scene" to 0, "song_ids" to emptyList<Long>()),
-                    ).let(::findTracks)
-                }.onFailure {
-                    AppLog.write("HOME", "personalized ${it.javaClass.simpleName}:${it.message.orEmpty()}")
-                }.getOrDefault(emptyList())
-            }
-            val fallbackTask = async {
-                runCatching {
-                    api("newsong.NewSongServer", "get_new_song_info", obj("type" to 5)).let(::findTracks)
-                }.onFailure {
-                    AppLog.write("HOME", "fallback ${it.javaClass.simpleName}:${it.message.orEmpty()}")
-                }.getOrDefault(emptyList())
-            }
-            val personalized = personalizedTask.await()
-            val fallback = fallbackTask.await()
-            val daily = if (personalized.size >= 20) personalized else {
-                (personalized + fallback).distinctBy(Track::id)
-            }
-            HomeData(daily, emptyList())
+        val session = cookie().orEmpty()
+        if (session.isBlank()) {
+            val data = post(webComm(), "newsong.NewSongServer", "get_new_song_info", obj("type" to 5), requestCookie = null)
+            requireQqDataSuccess(data, "新歌推荐")
+            val songs = findTracks(data).ifEmpty { throw QqResponseException("QQ 音乐暂未返回新歌推荐") }
+            HomeData(songs, emptyList())
+        } else {
+            val data = post(
+                playbackComm(android = true), "music.srfDissInfo.aiDissInfo", "uniform_get_Dissinfo",
+                obj("dirid" to 202, "optype" to 3, "tag" to 1, "userinfo" to 0, "pic_dpi" to 300),
+                requestCookie = session, normalizeRequestCookie = true,
+            )
+            HomeData(parseDailySongs(data), emptyList(), personalized = true)
         }
     }
 
     suspend fun searchTracks(query: String, cursor: String? = null): PagedTracks = withContext(Dispatchers.IO) {
-        val page = cursor?.toIntOrNull()?.coerceAtLeast(1) ?: 1
-        val items = webSearch(query, page, 0)["song"]?.jsonObject?.get("list") as? JsonArray ?: JsonArray(emptyList())
-        val searchObjects = items.mapNotNull { it as? JsonObject }
-        val parsedTracks = searchObjects.mapNotNull(::parseSearchTrack)
-        val directTracks = parsedTracks.distinctBy(Track::id)
-        val rejected = searchObjects.size - parsedTracks.size
-        val structuredItems = if (rejected > 0) runCatching {
-            val data = api(
-                "music.search.SearchCgiService", "DoSearchForQQMusicDesktop",
-                obj("remoteplace" to "txt.yqq.center", "search_type" to 0, "query" to query, "page_num" to page, "num_per_page" to 20, "grp" to 1),
-            )
-            data["body"]?.jsonObject?.get("song")?.jsonObject?.get("list") as? JsonArray ?: JsonArray(emptyList())
-        }.onFailure { error ->
-            AppLog.write("SEARCH", "structured fallback ${error.javaClass.simpleName}:${error.message.orEmpty()}")
-        }.getOrDefault(JsonArray(emptyList())) else JsonArray(emptyList())
-        val structuredTracks = structuredItems.mapNotNull { it as? JsonObject }.mapNotNull(::parseSearchTrack).distinctBy(Track::id)
-        val tracks = if (structuredTracks.size > directTracks.size) structuredTracks else directTracks
-        if (rejected > 0) AppLog.write(
-            "SEARCH",
-            "tracks page=$page ignored=$rejected fallback=${structuredTracks.size} returned=${tracks.size}",
-        )
-        PagedTracks(tracks, nextSearchCursor(page, maxOf(items.size, structuredItems.size)))
+        searchPage(query, QqSearchKind.Track, cursor, ::parseSearchTrack).let { (items, next) ->
+            PagedTracks(items.distinctBy(Track::id), next)
+        }
     }
 
     suspend fun searchCollections(type: String, query: String, cursor: String? = null): PagedCollections = withContext(Dispatchers.IO) {
-        val page = cursor?.toIntOrNull()?.coerceAtLeast(1) ?: 1
-        val items = if (type == "album") {
-            webSearch(query, page, 8)["album"]?.jsonObject?.get("list") as? JsonArray ?: JsonArray(emptyList())
-        } else {
-            val searchType = if (type == "artist") 1 else 3
-            val data = api("music.search.SearchCgiService", "DoSearchForQQMusicDesktop", obj("remoteplace" to "txt.yqq.center", "search_type" to searchType, "query" to query, "page_num" to page, "num_per_page" to 20, "grp" to 1))
-            val key = if (type == "artist") "singer" else "songlist"
-            data["body"]?.jsonObject?.get(key)?.jsonObject?.get("list") as? JsonArray ?: JsonArray(emptyList())
+        val kind = when (type) {
+            "artist" -> QqSearchKind.Artist
+            "album" -> QqSearchKind.Album
+            "playlist" -> QqSearchKind.Playlist
+            else -> throw IllegalArgumentException("不支持的搜索类型")
         }
-        var collections = items.mapNotNull { it as? JsonObject }.mapNotNull { searchCollection(type, it) }
-        if (collections.isEmpty() && page == 1) {
-            val key = if (type == "artist") "singer" else "songlist"
-            val suggestions = smartSearch(query)[key]?.jsonObject?.get("itemlist") as? JsonArray ?: JsonArray(emptyList())
-            collections = suggestions.mapNotNull { it as? JsonObject }.mapNotNull { searchCollection(type, it) }
+        searchPage(query, kind, cursor) { parseQqSearchCollection(kind, it) }.let { (items, next) ->
+            PagedCollections(items.distinctBy(MusicCollection::id), next)
         }
-        PagedCollections(collections, nextSearchCursor(page, items.size))
+    }
+
+    private suspend fun <T : Any> searchPage(
+        query: String,
+        kind: QqSearchKind,
+        cursor: String?,
+        parse: (JsonObject) -> T?,
+    ): Pair<List<T>, String?> {
+        require(query.isNotBlank() && query.length <= 100) { "搜索内容无效" }
+        suspend fun fetch(position: QqSearchCursor): Pair<List<T>, String?> {
+            val page = position.page
+            val data = when (position.source) {
+                QqSearchSource.Web -> webSearch(query, page, if (kind == QqSearchKind.Album) 8 else 0)
+                QqSearchSource.Desktop -> api(
+                    "music.search.SearchCgiService", "DoSearchForQQMusicDesktop",
+                    obj("remoteplace" to "txt.yqq.center", "search_type" to kind.code, "query" to query,
+                        "page_num" to page, "num_per_page" to QQ_SEARCH_PAGE_SIZE, "grp" to 1),
+                )
+                QqSearchSource.Lite -> {
+                    val session = cookie().orEmpty()
+                    val anonymous = session.isBlank()
+                    val comm = if (anonymous) obj("ct" to 11, "cv" to "1003006", "v" to "1003006",
+                        "tmeAppID" to "qqmusiclight", "nettype" to "NETWORK_WIFI", "udid" to "0", "uid" to "0")
+                    else playbackComm(android = true)
+                    post(
+                        comm, "music.search.SearchCgiService", "DoSearchForQQMusicLite",
+                        obj("search_id" to (100_000_000_000_000_000L + random.nextLong().ushr(1) % 900_000_000_000_000_000L).toString(),
+                            "remoteplace" to "search.android.keyboard", "query" to query,
+                            "search_type" to if (anonymous && kind == QqSearchKind.Track) 7 else kind.code,
+                            "num_per_page" to QQ_SEARCH_PAGE_SIZE, "page_num" to page,
+                            "highlight" to 0, "nqc_flag" to 0, "page_id" to 1, "grp" to 1),
+                        requestCookie = session.takeIf(String::isNotBlank), normalizeRequestCookie = !anonymous,
+                    )
+                }
+            }
+            val result = parseQqSearchPage(data, kind, position)
+            val items = result.items.mapNotNull { (it as? JsonObject)?.let(parse) }
+            if (result.items.isNotEmpty() && items.isEmpty()) {
+                throw QqResponseException("QQ 音乐搜索条目无法识别，请重试")
+            }
+            return items to result.nextCursor
+        }
+        // Once the first page chooses a source, later pages must stay on it.
+        if (cursor != null) return fetch(QqSearchCursor.decode(cursor))
+        if (query.length <= 60) try {
+            return fetch(QqSearchCursor(QqSearchSource.Lite, 1))
+        } catch (error: Exception) {
+            if (error !is QqResponseException && error !is QqBusinessException) throw error
+            AppLog.write("SEARCH", "lite unavailable ${error.javaClass.simpleName}; using compatibility search")
+        }
+        val fallback = if (kind == QqSearchKind.Track || kind == QqSearchKind.Album) QqSearchSource.Web else QqSearchSource.Desktop
+        return fetch(QqSearchCursor(fallback, 1))
     }
 
     suspend fun lyrics(id: String): LyricsData = withContext(Dispatchers.IO) {
@@ -993,33 +1031,26 @@ class ApiClient(
         }
     }
 
-    suspend fun library(): LibraryData = withContext(Dispatchers.IO) {
+    internal suspend fun createdPlaylists(): List<MusicCollection> = withContext(Dispatchers.IO) {
         requireLogin()
-        coroutineScope {
-            val playlistsTask = async {
-                api("music.musicasset.PlaylistBaseRead", "GetPlaylistByUin", obj("uin" to accountId()))
-            }
-            val collectedTask = async {
-                runCatching { favoritePlaylists() }.onFailure { error ->
-                    val detail = (error as? QqBusinessException)?.let { "business_code=${it.businessCode}" }
-                        ?: "${error.javaClass.simpleName}"
-                    AppLog.write("LIBRARY", "favorite playlists unavailable $detail")
-                }.getOrThrow()
-            }
-            val likedTask = async { likedTracks() }
-            val playlists = playlistsTask.await()
-            val collectedPlaylists = collectedTask.await()
-            val likedTracks = likedTask.await()
-            val accountPlaylists = parseAccountPlaylists(playlists)
-            normalizeLibraryData(
-                LibraryData(likedTracks, mergeLibraryPlaylists(accountPlaylists, collectedPlaylists)),
-            )
+        val data = api("music.musicasset.PlaylistBaseRead", "GetPlaylistByUin", obj("uin" to accountId()))
+        requireQqDataSuccess(data, "自建歌单")
+        val rows = data["v_playlist"] as? JsonArray ?: throw QqResponseException("QQ 音乐未返回自建歌单列表")
+        val rowsWithDirectory = rows.filterIsInstance<JsonObject>().filter { item ->
+            (item.string("dirId").ifBlank { item.string("dirid") }.toLongOrNull() ?: 0) > 0
         }
+        if (rowsWithDirectory.size != rows.size || data["bFinish"]?.let {
+                (it as? JsonPrimitive)?.let { value -> value.booleanOrNull ?: value.intOrNull?.let { number -> number != 0 } }
+            } == false) throw QqResponseException("QQ 音乐未完整返回自建歌单")
+        parseAccountPlaylists(data).filter { it.owned == true }
     }
 
-    private suspend fun likedTracks(): List<Track> = collectQqTrackPages(
-        fetchPage = { offset, size ->
-            api(
+    internal suspend fun likedTracks(): List<Track> = withContext(Dispatchers.IO) {
+        requireLogin()
+        val session = cookie().orEmpty()
+        collectQqTrackPages(fetchPage = { offset, size ->
+            requireCurrentCredentialAccount(session)
+            val data = api(
                 "music.srfDissInfo.DissInfo", "CgiGetDiss",
                 obj(
                     "disstid" to 0, "dirid" to 201, "tag" to true,
@@ -1028,23 +1059,34 @@ class ApiClient(
                     "enc_host_uin" to cookieValue("euin").orEmpty(),
                 ),
             )
-        },
-        parseTracks = ::findTracks,
-    )
+            requireCurrentCredentialAccount(session)
+            requireQqDataSuccess(data, "我喜欢")
+            data
+        }, parseTracks = ::findTracks)
+    }
 
-    private suspend fun favoritePlaylists(): List<MusicCollection> {
+    internal suspend fun favoritePlaylists(): List<MusicCollection> = withContext(Dispatchers.IO) {
+        requireLogin()
+        val session = cookie().orEmpty()
         val encryptedUin = cookieValue("euin").orEmpty()
-        if (encryptedUin.isBlank()) {
-            AppLog.write("LIBRARY", "favorite playlists encrypted_id=missing compatibility=unpaged")
-            return api(
+        suspend fun legacyFavorites(): List<MusicCollection> {
+            requireCurrentCredentialAccount(session)
+            val data = api(
                 "music.musicasset.PlaylistFavRead", "GetPlaylistFavInfo",
                 obj("uin" to accountId()),
-            ).let { parseFavoritePlaylists(parseQqPlaylistPage(it).items) }
+            )
+            val page = parseQqPlaylistPage(data)
+            if (page.hasMore == true || (page.total ?: 0) > page.items.size) {
+                throw QqResponseException("QQ 音乐未完整返回收藏歌单")
+            }
+            return parseFavoritePlaylists(page.items)
         }
+        if (encryptedUin.isBlank()) return@withContext legacyFavorites()
 
         var requestedOffset = 0
         try {
-            return collectQqPlaylistPages { offset, size ->
+            collectQqPlaylistPages { offset, size ->
+                requireCurrentCredentialAccount(session)
                 requestedOffset = offset
                 api(
                     "music.musicasset.PlaylistFavRead", "CgiGetPlaylistFavInfo",
@@ -1054,10 +1096,7 @@ class ApiClient(
         } catch (error: QqBusinessException) {
             if (requestedOffset != 0 || error.businessCode != 80050) throw error
             AppLog.write("LIBRARY", "favorite playlists compatibility=unpaged")
-            return api(
-                "music.musicasset.PlaylistFavRead", "GetPlaylistFavInfo",
-                obj("uin" to accountId()),
-            ).let { parseFavoritePlaylists(parseQqPlaylistPage(it).items) }
+            legacyFavorites()
         }
     }
 
@@ -1105,11 +1144,16 @@ class ApiClient(
         }
     }
 
-    suspend fun recent(): List<Track> = emptyList() // QQ Music has no stable public recent-play contract.
+    suspend fun recent(): List<Track> = withContext(Dispatchers.IO) {
+        requireLogin()
+        val data = post(playbackComm(android = true), "music.musicasset.PlayRecentlyRead", "GetPlayRecentlyInfo",
+            obj("type" to 2, "updateTime" to 0), normalizeRequestCookie = true)
+        parseCloudRecent(data)
+    }
 
     suspend fun diagnose(): String = withContext(Dispatchers.IO) {
         requireLogin()
-        val library = library()
+        val playlists = createdPlaylists()
         val track = home().daily.firstOrNull { !it.requiresVip && it.playable }
             ?: error("没有找到可用于播放诊断的免费歌曲")
         val stream = stream(track, QUALITY_STANDARD)
@@ -1119,43 +1163,56 @@ class ApiClient(
         http.newCall(request).execute().use { response ->
             AppLog.write("DIAG", "cdn status=${response.code}")
             if (response.code !in listOf(200, 206)) error("播放 CDN 响应 ${response.code}")
-            "登录有效 · ${library.playlists.size} 个歌单 · 播放 CDN ${response.code}"
+            "登录有效 · ${playlists.size} 个自建歌单 · 播放 CDN ${response.code}"
         }
     }
 
-    suspend fun like(track: Track, liked: Boolean): Ack = withContext(Dispatchers.IO) {
-        requireLogin()
-        val sessionCookie = cookie().orEmpty()
+    suspend fun like(track: Track, liked: Boolean): Ack {
+        val sessionCookie = cookie()?.takeIf(String::isNotBlank) ?: error("请先扫码登录")
+        return withContext(Dispatchers.IO) { writeLike(track, liked, sessionCookie) }
+    }
+
+    private suspend fun writeLike(track: Track, liked: Boolean, sessionCookie: String): Ack {
+        requireCurrentCredentialAccount(sessionCookie)
         val complete = if (track.numericId > 0) track else trackDetail(track.id)
         if (complete.numericId <= 0) error("QQ 音乐未返回歌曲数字标识，无法修改喜欢状态")
         val primary = qqFavoriteTrackWrite(complete, liked)
         try {
-            requireWriteAccepted(
-                post(
-                    qqFavoriteComm(accountId()),
-                    primary.module,
-                    primary.method,
-                    primary.param,
-                    requestCookie = sessionCookie,
-                    normalizeRequestCookie = true,
-                )
-            )
+            val current = cookie().orEmpty()
+            requireSameQqAccount(sessionCookie, current)
+            val data = post(qqFavoriteComm(MusicCookie.accountId(current).orEmpty()),
+                primary.module, primary.method, primary.param,
+                requestCookie = current, normalizeRequestCookie = true)
+            val code = qqWriteBusinessCode(data)
+            if (code != null && code != 0) throw QqBusinessException(code, "QQ 音乐没有保存喜欢状态 ($code)")
         } catch (error: QqBusinessException) {
             if (error.businessCode !in setOf(80105, 500003)) throw error
             AppLog.write("FAVORITE", "primary rejected code=${error.businessCode}; fallback=playlist201")
             val fallback = qqFavoritePlaylistFallback(complete, liked)
-            requireWriteAccepted(
+            val current = cookie().orEmpty()
+            requireSameQqAccount(sessionCookie, current)
+            requirePlaylistWriteAccepted(
                 post(
                     playbackComm(android = true),
                     fallback.module,
                     fallback.method,
                     fallback.param,
-                    requestCookie = sessionCookie,
+                    requestCookie = current,
                     normalizeRequestCookie = true,
-                )
+                ), directory = 201L,
             )
         }
-        Ack(true)
+        val current = cookie().orEmpty()
+        requireSameQqAccount(sessionCookie, current)
+        val status = post(
+            playbackComm(android = true), "music.musicasset.SongFavRead", "IsSongFanByMid",
+            obj("v_songMid" to listOf(primary.param.string("v_songMid"))),
+            requestCookie = current, normalizeRequestCookie = true,
+        )
+        if (parseQqLikeStatus(status, primary.param.string("v_songMid")) != liked) {
+            throw QqResponseException("QQ 音乐尚未确认这次修改，请刷新我喜欢查看")
+        }
+        return Ack(true)
     }
 
     suspend fun collection(type: String, collection: MusicCollection): CollectionDetail = withContext(Dispatchers.IO) {
@@ -1190,82 +1247,82 @@ class ApiClient(
             trackCount = total ?: maxOf(collection.trackCount, tracks.size))
     }
 
-    suspend fun createPlaylist(title: String): MusicCollection = withContext(Dispatchers.IO) {
-        requireLogin()
-        val data = writeApi("music.musicasset.PlaylistBaseWrite", "AddPlaylist", obj("dirName" to title))
-        val item = walkObjects(data).firstOrNull { it["dirId"] != null || it["tid"] != null } ?: JsonObject(emptyMap())
-        val dirId = item.string("dirId")
-        playlistDirectoryNumber(dirId)
-        MusicCollection(item.string("tid").ifBlank { dirId }, title, directoryId = dirId)
+    suspend fun createPlaylist(title: String): MusicCollection {
+        val session = playlistWriteSession()
+        return withContext(Dispatchers.IO) {
+            val data = writeApi("music.musicasset.PlaylistBaseWrite", "AddPlaylist", obj("dirName" to title), session)
+            requirePlaylistWriteAccepted(data)
+            val item = (data["result"] as? JsonObject) ?: data
+            val dirId = item.string("dirId").takeIf { (it.toLongOrNull() ?: 0) > 0 }
+                ?: throw QqResponseException("QQ 音乐未返回新歌单标识，请刷新查看")
+            MusicCollection(item.string("tid").ifBlank { dirId }, item.string("dirName").ifBlank { title },
+                trackCount = 0, directoryId = dirId, owned = true)
+        }
     }
 
-    suspend fun renamePlaylist(id: String, title: String): Ack = withContext(Dispatchers.IO) {
-        requireLogin()
-        writeApi("music.musicasset.PlaylistBaseWrite", "ModifyPlaylist", obj("dirId" to playlistDirectoryNumber(id), "dirName" to title))
-        Ack(true)
+    suspend fun renamePlaylist(id: String, title: String): Ack {
+        val session = playlistWriteSession()
+        return withContext(Dispatchers.IO) {
+            val directory = playlistDirectoryNumber(id)
+            requirePlaylistWriteAccepted(writeApi("music.musicasset.PlaylistBaseWrite", "ModifyPlaylist",
+                obj("dirId" to directory, "dirName" to title), session), directory)
+            Ack(true)
+        }
     }
 
-    suspend fun deletePlaylist(id: String): Ack = withContext(Dispatchers.IO) {
-        requireLogin()
-        writeApi("music.musicasset.PlaylistBaseWrite", "DelPlaylist", obj("dirId" to playlistDirectoryNumber(id)))
-        Ack(true)
+    suspend fun deletePlaylist(id: String): Ack {
+        val session = playlistWriteSession()
+        return withContext(Dispatchers.IO) {
+            val directory = playlistDirectoryNumber(id)
+            requirePlaylistWriteAccepted(writeApi("music.musicasset.PlaylistBaseWrite", "DelPlaylist",
+                obj("dirId" to directory), session), directory)
+            Ack(true)
+        }
     }
 
-    suspend fun changePlaylistTrack(id: String, track: Track, add: Boolean): Ack = withContext(Dispatchers.IO) {
-        requireLogin()
-        val sessionCookie = cookie().orEmpty()
-        val complete = if (track.numericId > 0) track else trackDetail(track.id)
-        if (complete.numericId <= 0) error("QQ 音乐未返回歌曲数字标识，无法修改歌单")
-        val write = qqPlaylistTrackWrite(playlistDirectoryNumber(id), complete, add)
-        requireWriteAccepted(
-            post(
-                playbackComm(android = true),
-                write.module,
-                write.method,
-                write.param,
-                requestCookie = sessionCookie,
-                normalizeRequestCookie = true,
-            )
-        )
-        Ack(true)
-    }
-
-    private suspend fun smartSearch(query: String): JsonObject {
-        return legacySearch("smartSearch", query = query)["data"]?.jsonObject
-            ?: error("QQ 音乐搜索响应无效")
+    suspend fun changePlaylistTrack(id: String, track: Track, add: Boolean): Ack {
+        val session = playlistWriteSession()
+        return withContext(Dispatchers.IO) {
+            val complete = if (track.numericId > 0) track else trackDetail(track.id)
+            if (complete.numericId <= 0) error("QQ 音乐未返回歌曲数字标识，无法修改歌单")
+            val directory = playlistDirectoryNumber(id)
+            val write = qqPlaylistTrackWrite(directory, complete, add)
+            requirePlaylistWriteAccepted(writeApi(write.module, write.method, write.param, session), directory)
+            Ack(true)
+        }
     }
 
     private suspend fun webSearch(query: String, page: Int, type: Int): JsonObject {
-        return legacySearch("search", query = query, page = page, type = type)["data"]?.jsonObject
-            ?: error("QQ 音乐搜索响应无效")
+        val result = legacySearch(query, page, type)
+        requireQqDataSuccess(result, "搜索")
+        return result["data"] as? JsonObject ?: throw QqResponseException("QQ 音乐搜索响应无效")
     }
 
-    private fun searchCollection(type: String, item: JsonObject): MusicCollection? {
-        val id = when (type) { "artist" -> item.string("singerMID").ifBlank { item.string("mid") }; "album" -> item.string("albumMID").ifBlank { item.string("mid") }; else -> item.string("dissid").ifBlank { item.string("id") }.ifBlank { item.string("mid") } }
-        val title = when (type) { "artist" -> item.string("singerName").ifBlank { item.string("name") }; "album" -> item.string("albumName").ifBlank { item.string("name") }; else -> item.string("dissname").ifBlank { item.string("name") } }
-        if (id.isBlank() || title.isBlank()) return null
-        val count = listOf("songNum", "song_count", "songnum", "total").firstNotNullOfOrNull { key -> item[key]?.jsonPrimitive?.intOrNull } ?: -1
-        return MusicCollection(id, title, normalizeHttpsUrl(item.string("singerPic").ifBlank { item.string("imgurl") }.ifBlank { item.string("pic") }), count)
+    internal suspend fun trackQualityFiles(mid: String): Map<String, Boolean> = withContext(Dispatchers.IO) {
+        qqTrackQualityFiles(trackDetailItem(mid))
     }
 
-    private suspend fun trackDetail(mid: String): Track {
+    private suspend fun trackDetail(mid: String): Track =
+        parseSearchTrackItem(trackDetailItem(mid)) ?: throw QqResponseException("QQ 音乐未返回有效歌曲详情")
+
+    private suspend fun trackDetailItem(mid: String): JsonObject {
         require(isUsableQqSongMid(mid)) { "歌曲信息已失效，请重新搜索后播放" }
         val data = webApi("music.pf_song_detail_svr", "get_song_detail_yqq", obj("song_mid" to mid))
-        return findTracks(data).firstOrNull() ?: error("无法读取歌曲详情")
+        return exactQqTrackDetail(data, mid)
     }
 
     private suspend fun api(module: String, method: String, param: JsonObject): JsonObject {
         return post(webComm(), module, method, param)
     }
 
-    private suspend fun writeApi(module: String, method: String, param: JsonObject): JsonObject =
-        post(
-            playbackComm(android = true),
-            module,
-            method,
-            param,
-            normalizeRequestCookie = true,
-        )
+    private fun playlistWriteSession() = cookie()?.takeIf(String::isNotBlank) ?: error("请先扫码登录")
+
+    private suspend fun writeApi(module: String, method: String, param: JsonObject, session: String): JsonObject {
+        val current = cookie().orEmpty()
+        requireSameQqAccount(session, current)
+        return post(playbackComm(android = true, session = current), module, method, param,
+            requestCookie = current, normalizeRequestCookie = true)
+    }
 
     private suspend fun webApi(
         module: String,
@@ -1273,14 +1330,6 @@ class ApiClient(
         param: JsonObject,
         callTimeoutMs: Long? = null,
     ): JsonObject = post(webComm(), module, method, param, callTimeoutMs = callTimeoutMs)
-
-    private fun requireWriteAccepted(data: JsonObject) {
-        val code = qqWriteBusinessCode(data) ?: return
-        if (code != 0) throw QqBusinessException(
-            code,
-            "QQ 音乐没有保存这次修改 ($code)",
-        )
-    }
 
     private suspend fun post(
         comm: JsonObject, module: String, method: String, param: JsonObject,
@@ -1293,21 +1342,33 @@ class ApiClient(
         formEncodedJson: Boolean = false,
     ): JsonObject {
         requireCurrentCredentialAccount(requestCookie)
-        val httpCookie = if (normalizeRequestCookie) normalizedAuthCookie(requestCookie.orEmpty()) else requestCookie
+        val liteGuest = comm.string("tmeAppID") == "qqmusiclight" && requestCookie == null
+        val httpCookie = when {
+            liteGuest -> "tmeLoginType=-1"
+            normalizeRequestCookie -> normalizedAuthCookie(requestCookie.orEmpty())
+            else -> requestCookie
+        }
         val payload = qqMusicuPayload(comm, module, method, param, requestKey)
+        val readOnly = isIdempotentQqReadMethod(method)
+        val userAgent = when {
+            formEncodedJson -> PC_UA
+            liteGuest -> "okhttp/3.14.9"
+            comm.int("ct") == 11 -> "QQMusic 20030508(android ${android.os.Build.VERSION.RELEASE})"
+            else -> WEB_UA
+        }
         val started = System.currentTimeMillis()
         val result = try {
-            musicuRequest(payload, httpCookie, comm.int("ct") == 11, callTimeoutMs, requestKey, formEncodedJson)
+            musicuRequest(payload, httpCookie, userAgent, readOnly, callTimeoutMs, requestKey, formEncodedJson)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
-            if (isIdempotentQqReadMethod(method) && isRecoverableQqReadFailure(error)) {
+            if (readOnly && isRecoverableQqReadFailure(error)) {
                 val delayMs = qqReadRetryDelayMs(error)
                 AppLog.write("API", "$module/$method transient=${error.javaClass.simpleName} retry=1 delay_ms=$delayMs")
                 delay(delayMs)
                 requireCurrentCredentialAccount(requestCookie)
                 try {
-                    musicuRequest(payload, httpCookie, comm.int("ct") == 11, callTimeoutMs, requestKey, formEncodedJson)
+                    musicuRequest(payload, httpCookie, userAgent, readOnly, callTimeoutMs, requestKey, formEncodedJson)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (retryError: Throwable) {
@@ -1320,7 +1381,8 @@ class ApiClient(
             }
         }
         requireCurrentCredentialAccount(requestCookie)
-        val code = result.int("code")
+        val code = (result["code"] as? JsonPrimitive)?.intOrNull
+            ?: throw QqResponseException("QQ 音乐响应缺少有效结果码")
         AppLog.write("API", "$module/$method code=$code ms=${System.currentTimeMillis() - started}")
         if (shouldRefreshCredential(module, method, code)) {
             if (requestCookie.isNullOrBlank()) {
@@ -1333,7 +1395,7 @@ class ApiClient(
                 val refreshedCookie = cookie()
                 requireSameQqAccount(requestCookie, refreshedCookie)
                 return post(
-                    comm = requestCommAfterCredentialRefresh(module),
+                    comm = requestCommAfterCredentialRefresh(module, comm.int("ct") == 11),
                     module = module,
                     method = method,
                     param = param,
@@ -1358,31 +1420,33 @@ class ApiClient(
             result.string("msg").ifBlank { result.string("message") }
                 .ifBlank { "QQ 音乐接口拒绝请求 ($code)" },
         )
-        return result["data"]?.jsonObject ?: JsonObject(emptyMap())
+        return result["data"] as? JsonObject ?: JsonObject(emptyMap())
     }
 
     private fun musicuRequest(
         payload: JsonObject,
         requestCookie: String?,
-        androidClient: Boolean,
+        userAgent: String,
+        readOnly: Boolean,
         callTimeoutMs: Long?,
         requestKey: String,
         formEncodedJson: Boolean,
     ): JsonObject {
+        val body = payload.toString().toRequestBody(if (formEncodedJson) FORM_JSON_MEDIA else JSON_MEDIA)
+        // Prevent OkHttp from replaying a mutation after an ambiguous transport failure.
+        val requestBody = if (readOnly) body else object : RequestBody() {
+            override fun contentType() = body.contentType()
+            override fun contentLength() = body.contentLength()
+            override fun isOneShot() = true
+            override fun writeTo(sink: BufferedSink) = body.writeTo(sink)
+        }
         val builder = Request.Builder()
             .url(QQ_MUSICU_URL)
-            .post(payload.toString().toRequestBody(if (formEncodedJson) FORM_JSON_MEDIA else JSON_MEDIA))
+            .post(requestBody)
             .header("Accept", "application/json")
             .header("Origin", "https://y.qq.com")
             .header("Referer", "https://y.qq.com/")
-            .header(
-                "User-Agent",
-                when {
-                    formEncodedJson -> PC_UA
-                    androidClient -> "QQMusic 20030508(android ${android.os.Build.VERSION.RELEASE})"
-                    else -> WEB_UA
-                },
-            )
+            .header("User-Agent", userAgent)
         requestCookie?.takeIf(String::isNotBlank)?.let { builder.header("Cookie", it) }
         val call = http.newCall(builder.build())
         callTimeoutMs?.takeIf { it > 0 }?.let { call.timeout().timeout(it, TimeUnit.MILLISECONDS) }
@@ -1404,29 +1468,16 @@ class ApiClient(
         }
     }
 
-    private suspend fun legacySearch(
-        operation: String,
-        query: String = "",
-        page: Int = 1,
-        type: Int = 0,
-    ): JsonObject {
-        require(operation in setOf("search", "smartSearch")) { "不支持的搜索接口" }
-        require(query.isNotBlank() && query.length <= 100) { "搜索内容无效" }
+    private suspend fun legacySearch(query: String, page: Int, type: Int): JsonObject {
         val url = "https://$QQ_LEGACY_HOST/".toHttpUrl().newBuilder().apply {
-            if (operation == "search") {
-                addPathSegments("soso/fcgi-bin/search_for_qq_cp")
-                addQueryParameter("format", "json")
-                addQueryParameter("p", page.coerceIn(1, 100).toString())
-                addQueryParameter("n", "20")
-                addQueryParameter("t", type.toString())
-                addQueryParameter("w", query)
-            } else {
-                addPathSegments("splcloud/fcgi-bin/smartbox_new.fcg")
-                addQueryParameter("format", "json")
-                addQueryParameter("key", query)
-            }
+            addPathSegments("soso/fcgi-bin/search_for_qq_cp")
+            addQueryParameter("format", "json")
+            addQueryParameter("p", page.toString())
+            addQueryParameter("n", QQ_SEARCH_PAGE_SIZE.toString())
+            addQueryParameter("t", type.toString())
+            addQueryParameter("w", query)
         }.build()
-        return legacyGet(url, operation)
+        return legacyGet(url, "search")
     }
 
     private suspend fun legacyProfile(): JsonObject {
@@ -1479,13 +1530,13 @@ class ApiClient(
         }
     }
 
-    private fun requestCommAfterCredentialRefresh(module: String): JsonObject = when (module) {
+    private fun requestCommAfterCredentialRefresh(module: String, android: Boolean): JsonObject = when (module) {
         "vkey.GetVkeyServer" -> playbackComm(android = false)
         "music.vkey.GetVkey" -> playbackComm(android = true)
         "music.musicasset.SongFavWrite" -> qqFavoriteComm(accountId())
         "music.musicasset.PlaylistBaseWrite",
         "music.musicasset.PlaylistDetailWrite" -> playbackComm(android = true)
-        else -> webComm()
+        else -> if (android) playbackComm(android = true) else webComm()
     }
 
     private suspend fun probePlaybackCredential(): Boolean {
@@ -1515,7 +1566,7 @@ class ApiClient(
         credentialVerifiedUntil = System.currentTimeMillis() + 5 * 60_000L
     }
 
-    private suspend fun refreshCredentialBlocking(staleCookie: String, provider: String): Boolean =
+    private suspend fun refreshCredentialBlocking(staleCookie: String, provider: String, proactive: Boolean = false): Boolean =
         credentialRefreshLock.withLock {
             val currentCookie = cookie().orEmpty()
             requireSameQqAccount(staleCookie, currentCookie)
@@ -1528,6 +1579,13 @@ class ApiClient(
                 return@withLock false
             }
             val values = cookieValues(staleCookie)
+            if (proactive) {
+                val expiry = qqMusicKeyExpiryMillis(values["musickeyCreateTime"]?.toLongOrNull(),
+                    values["keyExpiresIn"]?.toLongOrNull(), now) ?: return@withLock false
+                if (expiry - now > 30 * 60_000L ||
+                    (staleCookie == lastProactiveAttemptCookie && now - lastProactiveAttemptAt < 5 * 60_000L)
+                ) return@withLock false
+            }
             val musicId = MusicCookie.accountId(staleCookie).orEmpty()
             val musicKey = firstCookieValue(values, "qqmusic_key", "qm_keyst", "p_lskey")
             val refreshToken = values["refresh_token"].orEmpty()
@@ -1537,7 +1595,12 @@ class ApiClient(
             if (!musicId.matches(Regex("\\d{1,24}")) || musicKey.isBlank() || refreshToken.isBlank() || openId.isBlank() ||
                 provider == "qq" && accessToken.isBlank()
             ) {
+                if (proactive) return@withLock false
                 throw QqCredentialExpiredException("登录状态已失效，请重新扫码登录一次")
+            }
+            if (proactive) {
+                lastProactiveAttemptCookie = staleCookie
+                lastProactiveAttemptAt = now
             }
             val qqRequest = if (provider == "qq") {
                 qqCredentialRefreshRequest(
@@ -1582,6 +1645,7 @@ class ApiClient(
                 param,
                 requestCookie = null,
                 allowCredentialRefresh = false,
+                callTimeoutMs = 6_000L.takeIf { proactive },
                 requestKey = "QQRefreshKey",
                 formEncodedJson = true,
             )
@@ -1593,6 +1657,7 @@ class ApiClient(
             // otherwise the next request still presents the stale cookie while the
             // refresh is suppressed for 60s, kicking the user out for no reason.
             requireCurrentCredentialAccount(staleCookie)
+            currentCoroutineContext().ensureActive()
             if (!persistRefreshedCookie(staleCookie, refreshed)) {
                 requireCurrentCredentialAccount(staleCookie)
                 AppLog.write("AUTH", "credential persistence failed provider=$provider")
@@ -1675,8 +1740,8 @@ class ApiClient(
             "refresh_token" to response("refresh_token").ifBlank { previous["refresh_token"].orEmpty() },
             "access_token" to response("access_token").ifBlank { previous["access_token"].orEmpty() },
             "expired_at" to response("expired_at", "expiredAt").ifBlank { previous["expired_at"].orEmpty() },
-            "musickeyCreateTime" to response("musickeyCreateTime", "musickey_create_time").ifBlank { previous["musickeyCreateTime"].orEmpty() },
-            "keyExpiresIn" to response("keyExpiresIn", "key_expires_in").ifBlank { previous["keyExpiresIn"].orEmpty() },
+            "musickeyCreateTime" to response("musickeyCreateTime", "musickey_create_time"),
+            "keyExpiresIn" to response("keyExpiresIn", "key_expires_in"),
         )
         optional.forEach { (name, value) -> value.takeIf(::safeCookieValue)?.let { pairs[name] = it } }
         return pairs.entries.joinToString("; ") { "${it.key}=${it.value}" }
@@ -1702,9 +1767,10 @@ class ApiClient(
         put("g_tk", gtk); put("g_tk_new_20200303", gtk); put("format", "json"); put("inCharset", "utf-8"); put("outCharset", "utf-8"); put("notice", 0); put("need_new_code", 1)
     }
 
-    private fun playbackComm(android: Boolean) = buildJsonObject {
-        val id = accountId()
-        val key = cookieValue("qqmusic_key", "qm_keyst").orEmpty()
+    private fun playbackComm(android: Boolean, session: String = cookie().orEmpty()) = buildJsonObject {
+        val values = cookieValues(session)
+        val id = MusicCookie.accountId(session).orEmpty()
+        val key = firstCookieValue(values, "qqmusic_key", "qm_keyst")
         if (android) {
             put("ct", 11); put("cv", 20_030_508); put("v", 20_030_508)
             put("tmeAppID", "qqmusic"); put("chid", "10003505")
@@ -1713,7 +1779,7 @@ class ApiClient(
             put("g_tk", hash33(key)); put("g_tk_new_20200303", hash33(key))
         }
         put("uin", id); put("qq", id); put("authst", key)
-        put("tmeLoginType", cookieValue("tmeLoginType") ?: "1")
+        put("tmeLoginType", values["tmeLoginType"] ?: "1")
     }
 
     private fun findTracks(root: JsonElement): List<Track> = walkObjects(root).mapNotNull { value ->
@@ -1730,7 +1796,7 @@ class ApiClient(
             album = album.string("title").ifBlank { album.string("name") },
             artworkUrl = qmusicAlbumArtworkUrl(album.string("mid")).ifBlank { qmusicSongArtworkUrl(mid) },
             playable = value.int("isonly") == 0 && pay.int("pay_play") == 0,
-            qualities = parseQqQualityIds(value, file),
+            qualities = parseQqQualityIds(value),
             numericId = numericId, mediaMid = file.string("media_mid"), songType = value.int("type"),
             requiresVip = value.int("isonly") != 0 || pay.int("pay_play") != 0
         )

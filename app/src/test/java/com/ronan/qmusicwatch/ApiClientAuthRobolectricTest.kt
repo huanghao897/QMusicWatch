@@ -80,6 +80,10 @@ class ApiClientAuthRobolectricTest {
         put("refresh_token", "new-refresh-token")
     }
 
+    private fun confirmedLike() = buildJsonObject {
+        put("m_fan", buildJsonObject { put(track.id, true) })
+    }
+
     @Test fun normalizedWriteCookiesRefreshAndPersistAgainstTheRawSession() = runBlocking {
         val session = AtomicReference<String?>(staleCookie)
         val methods = mutableListOf<String>()
@@ -90,14 +94,18 @@ class ApiClientAuthRobolectricTest {
             session.compareAndSet(expected, refreshed)
         }) { call ->
             methods += call.method
-            if (call.method == "Login") reply(call, data = refreshedData()) else {
-                writeCookies += call.request.header("Cookie").orEmpty()
-                reply(call, code = if (writeCookies.size == 1) 104400 else 0)
+            when (call.method) {
+                "Login" -> reply(call, data = refreshedData())
+                "IsSongFanByMid" -> reply(call, data = confirmedLike())
+                else -> {
+                    writeCookies += call.request.header("Cookie").orEmpty()
+                    reply(call, code = if (writeCookies.size == 1) 104400 else 0)
+                }
             }
         }
 
         assertTrue(client.like(track, true).accepted)
-        assertEquals(listOf("AddSongFav", "Login", "AddSongFav"), methods)
+        assertEquals(listOf("AddSongFav", "Login", "AddSongFav", "IsSongFanByMid"), methods)
         assertEquals(staleCookie, persistedAgainst)
         assertTrue(writeCookies.first().contains("loginUin=12345"))
         assertTrue(writeCookies.first().contains("musickey=old-key"))
@@ -126,6 +134,7 @@ class ApiClientAuthRobolectricTest {
         val rotated = staleCookie.replace("old-key", "rotated-key")
         val writeCookies = mutableListOf<String>()
         val client = api(session) { call ->
+            if (call.method == "IsSongFanByMid") return@api reply(call, data = confirmedLike())
             assertEquals("AddSongFav", call.method)
             writeCookies += call.request.header("Cookie").orEmpty()
             if (writeCookies.size == 1) session.set(rotated)
@@ -201,10 +210,11 @@ class ApiClientAuthRobolectricTest {
         var loginCalls = 0
         var writeCalls = 0
         val client = api(session) { call ->
-            if (call.method == "Login") {
-                loginCalls++
-                reply(call, data = refreshedData())
-            } else reply(call, code = if (++writeCalls <= 3) 104400 else 0)
+            when (call.method) {
+                "Login" -> { loginCalls++; reply(call, data = refreshedData()) }
+                "IsSongFanByMid" -> reply(call, data = confirmedLike())
+                else -> reply(call, code = if (++writeCalls <= 3) 104400 else 0)
+            }
         }
         // The first replay under the new key and a second request during the
         // rotation cooldown are both retryable, not evidence of expired login.
@@ -222,10 +232,14 @@ class ApiClientAuthRobolectricTest {
         val session = AtomicReference<String?>(staleCookie)
         var refreshCalls = 0
         val client = api(session) { call ->
-            if (call.method == "Login") {
-                refreshCalls++
-                reply(call, data = if (refreshCalls == 1) JsonObject(emptyMap()) else refreshedData())
-            } else reply(call, code = if (session.get() == staleCookie) 104400 else 0)
+            when (call.method) {
+                "Login" -> {
+                    refreshCalls++
+                    reply(call, data = if (refreshCalls == 1) JsonObject(emptyMap()) else refreshedData())
+                }
+                "IsSongFanByMid" -> reply(call, data = confirmedLike())
+                else -> reply(call, code = if (session.get() == staleCookie) 104400 else 0)
+            }
         }
         val failure = assertThrows(QqResponseException::class.java) { runBlocking { client.like(track, true) } }
         assertFalse(requiresNewQrLogin(failure))
@@ -294,5 +308,62 @@ class ApiClientAuthRobolectricTest {
         requireSameQqAccount(staleCookie, staleCookie.replace("old-key", "rotated-key"))
         assertThrows(CancellationException::class.java) { requireSameQqAccount(staleCookie, otherCookie) }
         assertThrows(CancellationException::class.java) { requireSameQqAccount(staleCookie, null) }
+    }
+
+    @Test fun nearExpiryRenewalIsThrottledAfterATemporaryFailureAndDoesNotClearTheAccount() = runBlocking {
+        val nearExpiry = staleCookie + "; musickeyCreateTime=${System.currentTimeMillis() / 1000}; keyExpiresIn=1200"
+        val session = AtomicReference<String?>(nearExpiry)
+        var calls = 0
+        val client = api(session) { call ->
+            assertEquals("Login", call.method)
+            calls++
+            reply(call, status = 503)
+        }
+        assertFalse(client.renewCredentialIfNeeded("wechat"))
+        assertFalse(client.renewCredentialIfNeeded("wechat"))
+        assertEquals(1, calls)
+        assertEquals(nearExpiry, session.get())
+    }
+
+    @Test fun absentOrDistantExpiryDoesNotRunSpeculativeRenewal() = runBlocking {
+        val session = AtomicReference<String?>(staleCookie)
+        val client = api(session) { error("must not refresh without valid near-expiry metadata") }
+        assertFalse(client.renewCredentialIfNeeded("wechat"))
+        session.set(staleCookie + "; musickeyCreateTime=${System.currentTimeMillis() / 1000}; keyExpiresIn=86400")
+        assertFalse(client.renewCredentialIfNeeded("wechat"))
+    }
+
+    @Test fun aWriteWithoutReadBackEvidenceDoesNotReportSuccessOrRepeatTheWrite() {
+        val methods = mutableListOf<String>()
+        val client = api(AtomicReference(staleCookie)) { call ->
+            methods += call.method
+            if (call.method == "AddSongFav") assertTrue(call.request.body!!.isOneShot())
+            reply(call)
+        }
+        assertThrows(QqResponseException::class.java) { runBlocking { client.like(track, true) } }
+        assertEquals(listOf("AddSongFav", "IsSongFanByMid"), methods)
+    }
+
+    @Test fun playlistMutationRequiresAnExplicitMatchingAcknowledgement() = runBlocking {
+        for (data in listOf("{}", """{"retCode":7}""", """{"retCode":0,"result":{"dirId":999}}""")) {
+            val client = api(AtomicReference(staleCookie)) { call ->
+                assertEquals("DelSonglist", call.method)
+                reply(call, data = Json.parseToJsonElement(data).jsonObject)
+            }
+            assertThrows(IllegalStateException::class.java) {
+                runBlocking { client.changePlaylistTrack("101", track, false) }
+            }
+        }
+    }
+
+    @Test fun qualityFilesMustComeFromTheMatchingSongAndDoNotInferAbsenceFromMissingFields(): Unit = runBlocking {
+        val response = AtomicReference("""{"track_info":{"mid":"${track.id}","title":"Song","file":{"size_128mp3":1,"size_flac":0}}}""")
+        val client = api(AtomicReference(staleCookie)) { call ->
+            assertEquals("get_song_detail_yqq", call.method)
+            reply(call, data = Json.parseToJsonElement(response.get()).jsonObject)
+        }
+        assertEquals(mapOf("standard" to true, "sq" to false), client.trackQualityFiles(track.id))
+        response.set(response.get().replace(track.id, "003OUlho2HcRHC"))
+        assertThrows(QqResponseException::class.java) { runBlocking { client.trackQualityFiles(track.id) } }
     }
 }

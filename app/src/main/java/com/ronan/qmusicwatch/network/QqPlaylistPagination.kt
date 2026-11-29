@@ -23,6 +23,7 @@ internal data class QqPlaylistPage(val items: JsonArray, val total: Int?, val ha
 }
 
 internal fun parseQqPlaylistPage(root: JsonObject): QqPlaylistPage {
+    requireQqDataSuccess(root, "收藏歌单")
     fun containers(value: JsonObject): Sequence<JsonObject> = sequence {
         yield(value)
         value.values.filterIsInstance<JsonObject>().forEach { yieldAll(containers(it)) }

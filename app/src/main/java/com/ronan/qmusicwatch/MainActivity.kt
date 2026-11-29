@@ -124,16 +124,6 @@ import sh.calvin.reorderable.rememberReorderableLazyListState
 
 private val Green = WatchAccent
 private val Surface = WatchSurface
-internal enum class LibrarySection(val routeValue: String) {
-    Liked("liked"),
-    Created("created"),
-    Collected("collected");
-
-    companion object {
-        fun fromRoute(value: String?): LibrarySection = entries.firstOrNull { it.routeValue == value } ?: Liked
-    }
-}
-
 private fun libraryRoute(section: LibrarySection) = "library/${section.routeValue}"
 
 /**
@@ -598,7 +588,7 @@ class MainActivity : ComponentActivity() {
             composable("library/{section}") { entry ->
                 val pageState by vm.state.collectAsStateWithLifecycle()
                 val section = LibrarySection.fromRoute(entry.arguments?.getString("section"))
-                LaunchedEffect(section) { vm.loadLibrary() }
+                LaunchedEffect(section) { vm.loadLibrary(section) }
                 LibraryScreen(nav, pageState, vm, section)
             }
             composable("recent") { val pageState by vm.state.collectAsStateWithLifecycle(); LaunchedEffect(Unit) { vm.loadRecent() }; TrackListScreen("最近播放", pageState.recent, writablePlaylists(pageState.library?.playlists.orEmpty()), vm) { nav.popBackStack() } }
@@ -622,7 +612,6 @@ class MainActivity : ComponentActivity() {
                     activeQuality = pageState.activeStreamQuality,
                     playbackLoading = pageState.playbackLoading,
                     profile = pageState.profile,
-                    profileLoaded = pageState.profileLoaded,
                     playlists = writablePlaylists(pageState.library?.playlists.orEmpty()),
                     liked = pageState.library?.liked?.any { it.id == pageState.currentTrack?.id } == true,
                     openQueue = { nav.navigate("queue") },
@@ -787,13 +776,20 @@ class MainActivity : ComponentActivity() {
 @Composable private fun HomeScreen(nav: NavHostController, state: AppUiState, vm: AppViewModel, dailyCount: Int) {
     val dimensions = LocalWatchDimensions.current
     val pager = rememberPagerState { 2 }
-    var dailyOffset by remember { mutableIntStateOf(0) }
     val daily = state.home?.daily.orEmpty()
-    val shown = dailyBatch(daily, dailyOffset, dailyCount)
-    LaunchedEffect(pager.settledPage, state.sessionLoaded, vm.signedIn, state.profileLoaded, state.library, state.recentLoaded) {
+    var dailyOffset by remember(daily) { mutableIntStateOf(0) }
+    val shown = remember(daily, dailyOffset, dailyCount) { dailyBatch(daily, dailyOffset, dailyCount) }
+    val dailyTitle = when {
+        state.home?.personalized == true -> "每日推荐"
+        state.home != null && vm.signedIn -> "上次推荐"
+        vm.signedIn -> "每日推荐"
+        else -> "新歌推荐"
+    }
+    val knownSections = state.library?.knownSections.orEmpty()
+    LaunchedEffect(pager.settledPage, state.sessionLoaded, vm.signedIn) {
         if (pager.settledPage == 1 && vm.signedIn) {
             if (!state.profileLoaded) vm.loadProfile()
-            if (state.library == null) vm.loadLibrary()
+            (LibrarySection.entries - knownSections).forEach { vm.loadLibrary(it) }
             if (!state.recentLoaded) vm.loadRecent()
         }
     }
@@ -820,7 +816,19 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                item { WatchSectionHeader("每日推荐", action = "换一换") { if (daily.isNotEmpty()) dailyOffset = (dailyOffset + dailyCount) % daily.size } }
+                item { WatchSectionHeader(dailyTitle, action = "换一换".takeIf { daily.size > dailyCount }) {
+                    if (daily.isNotEmpty()) dailyOffset = (dailyOffset + dailyCount) % daily.size
+                } }
+                if (state.loading && shown.isEmpty()) item {
+                    Box(Modifier.fillMaxWidth().height(40.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    }
+                }
+                if (state.homeError != null) item {
+                    WatchListRow(if (shown.isEmpty()) "推荐加载失败" else "显示上次推荐", trailing = {
+                        Icon(Icons.Default.Refresh, "重试", Modifier.size(18.dp))
+                    }, onClick = { vm.loadHome() })
+                }
                 items(shown, key = { it.id }) { TrackRow(it, vm, queue = shown, playlists = writablePlaylists(state.library?.playlists.orEmpty())) }
             } else WatchLazyColumn(
                 Modifier.fillMaxSize().padding(horizontal = dimensions.screenPadding),
@@ -847,9 +855,9 @@ class MainActivity : ComponentActivity() {
                 if (vm.signedIn) {
                     item {
                         Row(Modifier.fillMaxWidth().height(48.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                            LibraryStat("喜欢", state.library?.liked?.size ?: 0, Icons.Default.Favorite, WatchLike) { nav.navigate(libraryRoute(LibrarySection.Liked)) }
-                            LibraryStat("创建", state.library?.playlists?.count { it.owned != false } ?: 0, Icons.AutoMirrored.Filled.QueueMusic, WatchAccent) { nav.navigate(libraryRoute(LibrarySection.Created)) }
-                            LibraryStat("收藏", state.library?.playlists?.count { it.owned == false } ?: 0, Icons.Default.LibraryMusic, WatchVip) { nav.navigate(libraryRoute(LibrarySection.Collected)) }
+                            LibraryStat("喜欢", state.library?.liked?.size?.takeIf { LibrarySection.Liked in knownSections }, Icons.Default.Favorite, WatchLike) { nav.navigate(libraryRoute(LibrarySection.Liked)) }
+                            LibraryStat("创建", state.library?.playlists?.count { it.owned != false }?.takeIf { LibrarySection.Created in knownSections }, Icons.AutoMirrored.Filled.QueueMusic, WatchAccent) { nav.navigate(libraryRoute(LibrarySection.Created)) }
+                            LibraryStat("收藏", state.library?.playlists?.count { it.owned == false }?.takeIf { LibrarySection.Collected in knownSections }, Icons.Default.LibraryMusic, WatchVip) { nav.navigate(libraryRoute(LibrarySection.Collected)) }
                         }
                     }
                 }
@@ -868,7 +876,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable private fun RowScope.LibraryStat(
     label: String,
-    count: Int,
+    count: Int?,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     tint: Color,
     onClick: () -> Unit,
@@ -883,7 +891,7 @@ class MainActivity : ComponentActivity() {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(icon, null, Modifier.size(14.dp), tint = tint)
                 Spacer(Modifier.width(3.dp))
-                Text(count.toString(), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                Text(count?.toString() ?: "—", fontSize = 13.sp, fontWeight = FontWeight.Bold)
             }
             Text(label, color = WatchTextSecondary, fontSize = 9.sp)
         }
@@ -1016,14 +1024,21 @@ private fun decodeServerQrImage(value: String) = runCatching {
                         CollectionRow(it) { vm.loadDetail(state.searchType, it); nav.navigate("detail") }
                     }
                 }
-                if (state.searchCursor != null) item {
+                val empty = state.searchTracks.isEmpty() && state.searchCollections.isEmpty()
+                val error = state.searchError
+                if (error != null && state.searchCursor == null) item {
+                    WatchListRow(error, onClick = { vm.search(state.searchQuery, type) })
+                } else if (empty && state.searchCursor == null && !state.searchLoading && state.searchQuery.isNotBlank()) item {
+                    Text("没有找到结果", color = WatchTextSecondary)
+                }
+                if (state.searchCursor != null || state.searchLoading) item {
                     TextButton(
                         { vm.search(state.searchQuery, state.searchType, loadMore = true) },
                         Modifier.fillMaxWidth(),
                         enabled = !state.searchLoading,
                     ) {
                         if (state.searchLoading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                        else Text("加载更多")
+                        else Text(if (error == null) "加载更多" else "加载失败，重试")
                     }
                 }
             }
@@ -1040,6 +1055,10 @@ private fun decodeServerQrImage(value: String) = runCatching {
     var title by remember { mutableStateOf("") }
     val created = state.library?.playlists.orEmpty().filter { it.owned != false }
     val collected = state.library?.playlists.orEmpty().filter { it.owned == false }
+    val known = section in state.library?.knownSections.orEmpty()
+    val loading = section in state.libraryLoading
+    val error = state.libraryErrors[section]
+    val showEmpty = known && !loading && error == null
     val pageTitle = when (section) {
         LibrarySection.Liked -> "我喜欢"
         LibrarySection.Created -> "我创建的歌单"
@@ -1055,23 +1074,22 @@ private fun decodeServerQrImage(value: String) = runCatching {
                 title = ""; creating = true
             }
         }
-        if (state.libraryLoading && state.library == null) item {
+        if (loading && !known) item {
             Box(Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
             }
         }
-        state.libraryError?.let { error -> item {
+        if (error != null) item {
             WatchListRow(
-                title = if (state.library == null) "读取失败，点击重试" else "刷新失败，点击重试",
-                subtitle = error,
+                title = error,
                 trailing = { Icon(Icons.Default.Refresh, null, Modifier.size(18.dp)) },
-                onClick = { vm.loadLibrary() },
+                onClick = { vm.loadLibrary(section) },
             )
-        } }
+        }
         when (section) {
             LibrarySection.Liked -> {
                 items(state.library?.liked.orEmpty(), key = { it.id }) { TrackRow(it, vm, liked = true, queue = state.library?.liked.orEmpty(), playlists = created) }
-                if (state.library != null && state.library.liked.isEmpty() && state.libraryError == null && !state.libraryLoading) item { Text("还没有喜欢的歌曲", color = Color.Gray) }
+                if (showEmpty && state.library?.liked.isNullOrEmpty()) item { Text("还没有喜欢的歌曲", color = WatchTextSecondary) }
             }
             LibrarySection.Created -> {
                 items(created, key = { "${it.directoryId}:${it.id}" }) { item ->
@@ -1094,11 +1112,11 @@ private fun decodeServerQrImage(value: String) = runCatching {
                         onClick = { vm.loadDetail("playlist", item, editable = true); nav.navigate("detail") },
                     )
                 }
-                if (state.library != null && created.isEmpty() && state.libraryError == null && !state.libraryLoading) item { Text("还没有创建歌单", color = Color.Gray) }
+                if (showEmpty && created.isEmpty()) item { Text("还没有创建歌单", color = WatchTextSecondary) }
             }
             LibrarySection.Collected -> {
                 items(collected, key = { "${it.directoryId}:${it.id}" }) { item -> CollectionRow(item) { vm.loadDetail("playlist", item); nav.navigate("detail") } }
-                if (state.library != null && collected.isEmpty() && state.libraryError == null && !state.libraryLoading) item { Text("还没有收藏歌单", color = Color.Gray) }
+                if (showEmpty && collected.isEmpty()) item { Text("还没有收藏歌单", color = WatchTextSecondary) }
             }
         }
     }
@@ -1174,7 +1192,7 @@ private fun decodeServerQrImage(value: String) = runCatching {
     lyricAnimation: String, lyricAlignment: String, lowPowerPlayer: Boolean, rotaryVolumeEnabled: Boolean, quality: String,
     activeQuality: String,
     playbackLoading: Boolean,
-    profile: UserProfile?, profileLoaded: Boolean, playlists: List<MusicCollection>, liked: Boolean,
+    profile: UserProfile?, playlists: List<MusicCollection>, liked: Boolean,
     openQueue: () -> Unit, onBack: () -> Unit,
 ) {
     val dimensions = LocalWatchDimensions.current
@@ -1206,14 +1224,11 @@ private fun decodeServerQrImage(value: String) = runCatching {
     val lyricListDragged by listState.interactionSource.collectIsDraggedAsState()
     var manualLyricSelection by remember(track.id) { mutableStateOf(false) }
     var manualLyricInteraction by remember(track.id) { mutableIntStateOf(0) }
-    var selectedLike by remember(track.id) { mutableStateOf<Boolean?>(null) }
-    var likePending by remember(track.id) { mutableStateOf(false) }
     var showPlaylistDialog by remember(track.id) { mutableStateOf(false) }
     var showQualityDialog by remember(track.id) { mutableStateOf(false) }
     var showModeDialog by remember(track.id) { mutableStateOf(false) }
     var showOptionsDialog by remember(track.id) { mutableStateOf(false) }
     var showVolumeDialog by remember { mutableStateOf(false) }
-    val effectiveLiked = selectedLike ?: liked
     val playerAccent = WatchAccent
     val centeredLyricIndex by remember(listState) {
         derivedStateOf {
@@ -1586,18 +1601,8 @@ private fun decodeServerQrImage(value: String) = runCatching {
                         }
                         Spacer(Modifier.height(if (compactPlayer) 8.dp else 10.dp))
                         PlayerQuickActions(
-                            liked = effectiveLiked,
-                            onLike = {
-                                if (!likePending) {
-                                    val target = !effectiveLiked
-                                    selectedLike = target
-                                    likePending = true
-                                    vm.like(track, target) { success ->
-                                        likePending = false
-                                        selectedLike = target.takeIf { success }
-                                    }
-                                }
-                            },
+                            liked = liked,
+                            onLike = { vm.like(track, !liked) },
                             onQueue = openQueue,
                             onVolume = { showVolumeDialog = true },
                             onMore = { showOptionsDialog = true },
@@ -1732,9 +1737,7 @@ private fun decodeServerQrImage(value: String) = runCatching {
         onDismiss = { showVolumeDialog = false },
     )
     if (showOptionsDialog) PlayerOptionsDialog(
-        qualityLabel = qualityShortLabel(
-            activeQuality.takeUnless { it == QUALITY_LEGACY_UNKNOWN }.orEmpty().ifBlank { quality },
-        ),
+        qualityLabel = qualityShortLabel(activeQuality),
         playMode = playMode,
         onPlaylist = {
             showOptionsDialog = false
@@ -1846,16 +1849,21 @@ private fun decodeServerQrImage(value: String) = runCatching {
     vm: AppViewModel,
     onDismiss: () -> Unit,
 ) {
-    val options = qualityAvailability(track, profile)
+    val mid = track?.id
+    var files by remember(mid, vm.accountId) { mutableStateOf(emptyMap<String, Boolean>()) }
+    LaunchedEffect(mid, vm.accountId) { if (mid != null) files = vm.trackQualityFiles(mid) }
+    val options = remember(track, profile, files) { qualityAvailability(track, profile, fileAvailability = files) }
     WatchSelectionDialog(
         title = if (track == null) "默认音质" else "选择音质",
         onDismissRequest = onDismiss,
     ) {
+        if (activeQuality != null) item {
+            Text("当前 · ${qualityShortLabel(activeQuality)}", color = WatchTextSecondary, fontSize = 11.sp,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp))
+        }
         items(options, key = { it.id }) { option ->
             val selected = normalizeQualityId(selectedQuality) == option.id
-            val active = activeQuality != null &&
-                activeQuality != QUALITY_LEGACY_UNKNOWN &&
-                normalizeQualityId(activeQuality) == option.id
+            val active = activeQuality != null && reportedQualityId(activeQuality) == option.id
             WatchSelectionRow(
                 title = option.label,
                 selected = active || (activeQuality == null && selected),
@@ -2376,9 +2384,8 @@ private fun formatFileSize(bytes: Long): String = when {
     val artworkRequest = rememberArtworkImageRequest(track.artworkUrl, 96)
     var menu by remember { mutableStateOf(false) }
     var choosePlaylist by remember { mutableStateOf(false) }
-    var selectedLike by remember(track.id) { mutableStateOf<Boolean?>(null) }
-    var likePending by remember(track.id) { mutableStateOf(false) }
-    val effectiveLiked = selectedLike ?: liked
+    val effectiveLiked by remember(vm, track.id) { vm.trackLiked(track.id) }
+        .collectAsStateWithLifecycle(initialValue = liked || vm.isTrackLiked(track.id))
     Surface(
         onClick = { vm.requestPlay(track, sourceQueue = queue) },
         modifier = Modifier.fillMaxWidth().height(dimensions.trackRowHeight),
@@ -2410,12 +2417,7 @@ private fun formatFileSize(bytes: Long): String = when {
     ) {
         item {
             WatchActionRow(if (effectiveLiked) Icons.Default.Favorite else Icons.Default.FavoriteBorder, if (effectiveLiked) "取消喜欢" else "喜欢", if (effectiveLiked) WatchLike else WatchTextPrimary) {
-                if (!likePending) {
-                    val target = !effectiveLiked
-                    selectedLike = target
-                    likePending = true
-                    vm.like(track, target) { success -> likePending = false; selectedLike = target.takeIf { success } }
-                }
+                vm.like(track, !effectiveLiked)
                 menu = false
             }
         }

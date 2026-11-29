@@ -41,14 +41,16 @@ class LibraryApiRobolectricTest {
         return api
     }
 
-    @Test fun favoriteFailureFailsTheLibraryInsteadOfReturningAnEmptyFavoriteSection() {
+    @Test fun favoriteFailureDoesNotPreventReadingLikesAndCreatedPlaylists() = runBlocking {
         val api = client { method -> when (method) {
             "GetPlaylistByUin" -> 0 to """{"v_playlist":[]}"""
             "CgiGetPlaylistFavInfo" -> 123 to "{}"
             else -> 0 to """{"songlist":[]}"""
         } }
-        val error = assertThrows(QqBusinessException::class.java) { runBlocking { api.library() } }
+        val error = assertThrows(QqBusinessException::class.java) { runBlocking { api.favoritePlaylists() } }
         assertEquals(123, error.businessCode)
+        assertTrue(api.createdPlaylists().isEmpty())
+        assertTrue(api.likedTracks().isEmpty())
     }
 
     @Test fun legacyFavoritesMissingTheirListAreNotAcceptedAsAnEmptyLibrary() {
@@ -59,7 +61,7 @@ class LibraryApiRobolectricTest {
                 else -> """{"songlist":[]}"""
             }
         }
-        assertThrows(QqResponseException::class.java) { runBlocking { api.library() } }
+        assertThrows(QqResponseException::class.java) { runBlocking { api.favoritePlaylists() } }
     }
 
     @Test fun legacyCompatibilityFallbackStillAcceptsAnExplicitEmptyList() = runBlocking {
@@ -69,9 +71,7 @@ class LibraryApiRobolectricTest {
             "GetPlaylistByUin" -> 0 to """{"v_playlist":[]}"""
             else -> 0 to """{"songlist":[]}"""
         } }
-        val library = api.library()
-        assertTrue(library.playlists.isEmpty())
-        assertTrue(library.liked.isEmpty())
+        assertTrue(api.favoritePlaylists().isEmpty())
     }
 
     @Test fun detailRetainsCustomPlaylistCoverAndDeclaredCountEvenIfATrackCannotBeParsed() = runBlocking {

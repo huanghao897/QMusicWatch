@@ -15,6 +15,7 @@ import androidx.work.WorkManager
 import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
 import com.ronan.qmusicwatch.data.DownloadEntity
+import com.ronan.qmusicwatch.data.RecentEntity
 import com.ronan.qmusicwatch.model.SessionTokens
 import com.ronan.qmusicwatch.model.Track
 import com.ronan.qmusicwatch.model.PlaybackSnapshot
@@ -22,6 +23,7 @@ import com.ronan.qmusicwatch.model.CollectionDetail
 import com.ronan.qmusicwatch.model.CachedAccountSnapshot
 import com.ronan.qmusicwatch.model.CachedAccountSnapshots
 import com.ronan.qmusicwatch.model.LibraryData
+import com.ronan.qmusicwatch.model.LibrarySection
 import com.ronan.qmusicwatch.model.MusicCollection
 import com.ronan.qmusicwatch.lyrics.LyricLine
 import com.ronan.qmusicwatch.network.ControlPlaneClient
@@ -101,7 +103,8 @@ class PlaybackSettingsRobolectricTest {
             if (isStream) streamRequests += body
             val data = responseData?.invoke(body) ?: if (isStream) {
                 """{"midurlinfo":[{"purl":"F000media-mid.flac","filename":"F000media-mid.flac"}],"sip":["https://dl.stream.qqmusic.qq.com/"],"expiration":3600}"""
-            } else """{"songlist":[],"lyric":"","trans":""}"""
+            } else if (body.contains("DelSonglist")) """{"retCode":0}"""
+            else """{"songlist":[],"lyric":"","trans":""}"""
             val payload = if (request.url.host == "heyboxlite.xyz") {
                 """{"ok":false,"error":{"code":"TEST_STUB","message":"test only"}}"""
             } else """{"code":0,"req_0":{"code":0,"data":$data}}"""
@@ -369,7 +372,7 @@ class PlaybackSettingsRobolectricTest {
         assertNull(vm.state.value.message)
     }
 
-    @Test fun failedLibraryRefreshPreservesTheAccountSnapshotAndExistingPlaylists() = runBlocking {
+    @Test fun failedCollectedRefreshPreservesItsSnapshotWhileOtherSectionsUpdate() = runBlocking {
         val library = LibraryData(listOf(track), listOf(MusicCollection("9988", "收藏歌单", owned = false)))
         val saved = Json.encodeToString(CachedAccountSnapshots(listOf(
             CachedAccountSnapshot("test-owner", library = library, updatedAt = 100L),
@@ -377,17 +380,19 @@ class PlaybackSettingsRobolectricTest {
         app.settings.setAccountSnapshots(saved)
         responseData = { body ->
             if (body.contains("GetPlaylistFavInfo")) throw java.io.IOException("synthetic favorite failure")
-            """{"v_playlist":[],"songlist":[]}"""
+            """{"v_playlist":[{"tid":"1234","dirId":101,"dirName":"新歌单"}],"songlist":[]}"""
         }
         val vm = viewModel()
         val refresh = vm.loadLibrary()
         awaitCondition { refresh.isCompleted }
         refresh.join()
-        assertEquals(library, vm.state.value.library)
-        assertNotNull(vm.state.value.libraryError)
-        assertFalse(vm.state.value.libraryLoading)
-        assertTrue(vm.state.value.offlineSnapshot)
-        assertEquals(saved, app.settings.accountSnapshots.first())
+        val updated = vm.state.value.library!!
+        assertTrue(updated.liked.isEmpty())
+        assertEquals(setOf("1234", "9988"), updated.playlists.map(MusicCollection::id).toSet())
+        assertEquals(setOf(LibrarySection.Collected), vm.state.value.libraryErrors.keys)
+        assertTrue(vm.state.value.libraryLoading.isEmpty())
+        val snapshot = Json.decodeFromString<CachedAccountSnapshots>(app.settings.accountSnapshots.first())
+        assertEquals(updated, snapshot.items.single { it.accountId == "test-owner" }.library)
     }
 
     @Test fun initialLibraryFailureIsNotEmptySuccessAndCanBeRetried() = runBlocking {
@@ -399,19 +404,19 @@ class PlaybackSettingsRobolectricTest {
         val failed = vm.loadLibrary()
         awaitCondition { failed.isCompleted }
         failed.join()
-        assertNull(vm.state.value.library)
-        assertNotNull(vm.state.value.libraryError)
-        assertFalse(vm.state.value.libraryLoading)
+        assertEquals(setOf(LibrarySection.Liked, LibrarySection.Created), vm.state.value.library!!.knownSections)
+        assertNotNull(vm.state.value.libraryErrors[LibrarySection.Collected])
+        assertTrue(vm.state.value.libraryLoading.isEmpty())
 
         responseData = { body ->
             if (body.contains("GetPlaylistFavInfo")) """{"v_list":[{"tid":"9988","dissname":"重新读取的歌单","songnum":42}]}"""
             else """{"v_playlist":[],"songlist":[]}"""
         }
-        val retry = vm.loadLibrary()
+        val retry = vm.loadLibrary(LibrarySection.Collected)
         awaitCondition { retry.isCompleted }
         retry.join()
-        assertNull(vm.state.value.libraryError)
-        assertFalse(vm.state.value.libraryLoading)
+        assertTrue(vm.state.value.libraryErrors.isEmpty())
+        assertTrue(vm.state.value.libraryLoading.isEmpty())
         assertFalse(vm.state.value.offlineSnapshot)
         assertEquals(listOf("9988"), vm.state.value.library!!.playlists.map(MusicCollection::id))
         val saved = Json.decodeFromString<CachedAccountSnapshots>(app.settings.accountSnapshots.first())
@@ -432,13 +437,122 @@ class PlaybackSettingsRobolectricTest {
         val first = vm.loadLibrary()
         try {
             awaitCondition { entered.count == 0L }
-            assertTrue(vm.state.value.libraryLoading)
+            assertTrue(LibrarySection.Collected in vm.state.value.libraryLoading)
             assertSame(first, vm.loadLibrary())
         } finally { release.countDown() }
         awaitCondition { first.isCompleted }
         first.join()
-        assertFalse(vm.state.value.libraryLoading)
-        assertNull(vm.state.value.libraryError)
+        assertTrue(vm.state.value.libraryLoading.isEmpty())
+        assertTrue(vm.state.value.libraryErrors.isEmpty())
+    }
+
+    @Test fun aConfirmedLikeSurvivesAnOlderLikedListRead() = runBlocking {
+        val vm = viewModel()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val writes = CopyOnWriteArrayList<String>()
+        val song = track.copy(numericId = 42)
+        responseData = { body -> when {
+            body.contains("CgiGetDiss") -> {
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                """{"songlist":[]}"""
+            }
+            body.contains("AddSongFav") -> {
+                writes += body
+                """{"retCode":0}"""
+            }
+            body.contains("IsSongFanByMid") -> """{"m_fan":{"${song.id}":true}}"""
+            else -> null
+        } }
+        val read = vm.loadLibrary(LibrarySection.Liked)
+        try {
+            awaitCondition { entered.count == 0L }
+            val write = vm.like(song, true)
+            val duplicate = vm.like(song, true)
+            awaitCondition { write.isCompleted && duplicate.isCompleted }
+            assertTrue(vm.isTrackLiked(song.id))
+            assertEquals(1, writes.size)
+        } finally { release.countDown() }
+        awaitCondition { read.isCompleted }
+        assertTrue(vm.isTrackLiked(song.id))
+        val cache = Json.decodeFromString<CachedAccountSnapshots>(app.settings.accountSnapshots.first())
+        assertEquals(listOf(song.id), cache.items.single().library!!.liked.map(Track::id))
+    }
+
+    @Test fun failedSearchPageKeepsResultsAndRetriesTheSameSourceAndPage() = runBlocking {
+        val vm = viewModel()
+        val calls = CopyOnWriteArrayList<String>()
+        val secondId = "003OUlho2HcRHC"
+        var allowNextPage = false
+        responseData = { body ->
+            check(body.contains("DoSearchForQQMusicLite"))
+            calls += body
+            if (!body.contains("\"page_num\":2")) {
+                """{"body":{"item_song":[{"mid":"${track.id}","title":"First"}]},"meta":{"nextpage":2}}"""
+            } else if (allowNextPage) {
+                """{"body":{"item_song":[{"mid":"$secondId","title":"Second"}]},"meta":{"nextpage":0}}"""
+            } else """{"unexpected":true}"""
+        }
+        vm.search("fixture", "track")
+        awaitCondition { vm.state.value.searchCursor != null }
+        val cursor = vm.state.value.searchCursor
+        vm.search("fixture", "track", loadMore = true)
+        awaitCondition { vm.state.value.searchError != null }
+        assertEquals(listOf(track.id), vm.state.value.searchTracks.map(Track::id))
+        assertEquals(cursor, vm.state.value.searchCursor)
+        allowNextPage = true
+        vm.search("fixture", "track", loadMore = true)
+        awaitCondition { vm.state.value.searchTracks.size == 2 }
+        assertNull(vm.state.value.searchError)
+        assertNull(vm.state.value.searchCursor)
+        assertEquals(listOf(track.id, secondId), vm.state.value.searchTracks.map(Track::id))
+        assertEquals(3, calls.size)
+        assertTrue(calls.drop(1).all { it.contains("\"page_num\":2") })
+    }
+
+    @Test fun malformedDailyRefreshKeepsTheLastSuccessfulAccountRecommendations() = runBlocking {
+        val vm = viewModel()
+        responseData = { body ->
+            if (body.contains("uniform_get_Dissinfo")) {
+                assertTrue(body.contains("\"dirid\":202"))
+                """{"songlist":[{"mid":"${track.id}","title":"Daily song"}]}"""
+            } else null
+        }
+        val first = vm.loadHome()
+        awaitCondition { first.isCompleted }
+        val firstHome = vm.state.value.home!!
+        assertTrue(firstHome.personalized)
+        assertEquals(listOf(track.id), firstHome.daily.map(Track::id))
+        responseData = { "{}" }
+        val refresh = vm.loadHome()
+        awaitCondition { refresh.isCompleted }
+        assertNotNull(vm.state.value.homeError)
+        assertEquals(firstHome, vm.state.value.home)
+        val cache = Json.decodeFromString<CachedAccountSnapshots>(app.settings.accountSnapshots.first())
+        assertEquals(firstHome, cache.items.single().home)
+    }
+
+    @Test fun recentHistoryDisplaysLocalRowsBeforeCloudFinishesAndKeepsThemOnFailure() = runBlocking {
+        app.db.recent().upsert(RecentEntity(track.id, "test-owner", track.title, "Artist", "", "", System.currentTimeMillis()))
+        val vm = viewModel()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        responseData = { body ->
+            if (body.contains("GetPlayRecentlyInfo")) {
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                "{}"
+            } else null
+        }
+        val read = vm.loadRecent()
+        try {
+            awaitCondition { entered.count == 0L }
+            assertTrue(vm.state.value.recentLoaded)
+            assertEquals(listOf(track.id), vm.state.value.recent.map(Track::id))
+        } finally { release.countDown() }
+        awaitCondition { read.isCompleted }
+        assertEquals(listOf(track.id), vm.state.value.recent.map(Track::id))
     }
 
     @Test fun removingATrackAlsoUpdatesTheDeclaredPlaylistCount() = runBlocking {

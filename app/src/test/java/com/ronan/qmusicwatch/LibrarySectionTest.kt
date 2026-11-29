@@ -1,5 +1,6 @@
 package com.ronan.qmusicwatch
 
+import com.ronan.qmusicwatch.model.LibrarySection
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
