@@ -145,7 +145,11 @@ class ControlPlaneClient(
         check(response.accepted)
     }
 
-    fun download(request: Request): Response = http.newCall(request).execute()
+    fun download(request: Request): Response = http.newCall(request).apply {
+        // LTE watches can make steady progress for well over the 40 s API budget.
+        // Retain the short connection and stalled-read timeouts.
+        timeout().timeout(4, TimeUnit.MINUTES)
+    }.execute()
 
     fun downloadRequest(url: String, rangeStart: Long = 0): Request {
         require(trustedDownloadUrl(url)) { "安装包下载地址不受信任" }

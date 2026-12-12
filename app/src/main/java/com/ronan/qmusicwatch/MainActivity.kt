@@ -153,7 +153,7 @@ private fun Modifier.watchSwipeBack(
 }
 
 private fun nextPlayMode(mode: String) = when (mode) { "sequential" -> "repeat_one"; "repeat_one" -> "loop_all"; "loop_all" -> "shuffle"; else -> "sequential" }
-private fun playModeName(mode: String) = when (mode) { "repeat_one" -> "单曲循环"; "loop_all" -> "列表循环"; "shuffle" -> "随机播放"; else -> "顺序播放" }
+private fun playModeName(mode: String) = when (mode) { "repeat_one" -> "单曲循环"; "loop_all" -> "列表循环"; "shuffle" -> "随机列表"; else -> "顺序播放" }
 private fun playModeIcon(mode: String) = when (mode) { "repeat_one" -> Icons.Default.RepeatOne; "loop_all" -> Icons.Default.Repeat; "shuffle" -> Icons.Default.Shuffle; else -> Icons.Default.FormatListNumbered }
 internal fun lyricTime(ms: Long): String {
     val safe = ms.coerceAtLeast(0)
@@ -373,11 +373,12 @@ class MainActivity : ComponentActivity() {
     val snackbar = remember { SnackbarHostState() }
     val openVerifiedInstaller: (UpdateUiState.Ready) -> Unit = { ready ->
         vm.prepareUpdateInstall(ready.release, ready.filePath) { verified ->
-            runCatching { context.startActivity(UpdateInstaller.installIntent(context, verified)) }
+            runCatching { UpdateInstaller.launch(context, verified) }
                 .onSuccess { installLaunchError = null }
                 .onFailure { error ->
-                    AppLog.write("INTENT", "${error.javaClass.simpleName}:${error.message.orEmpty()}")
-                    installLaunchError = "系统没有可用的 APK 安装器"
+                    AppLog.write("UPDATE", "stage=installer reason=${error.javaClass.simpleName}")
+                    installLaunchError = if (error is SecurityException) "系统限制了安装，请检查安装权限"
+                        else "已校验，但系统未提供安装器。请通过手表配套工具安装 APK"
                 }
         }
     }
@@ -389,7 +390,8 @@ class MainActivity : ComponentActivity() {
         if (ready != null && UpdateInstaller.canInstallPackages(context)) {
             openVerifiedInstaller(ready)
         } else if (requestedId > 0) {
-            installLaunchError = "需要允许 QMusic Watch 安装未知来源应用"
+            AppLog.write("UPDATE", "stage=permission granted=false")
+            installLaunchError = "请在手表设置中允许 QMusic Watch 安装应用"
         }
     }
     val requestUpdateInstall: (UpdateUiState.Ready) -> Unit = { ready ->
@@ -398,11 +400,17 @@ class MainActivity : ComponentActivity() {
             openVerifiedInstaller(ready)
         } else {
             permissionInstallId = ready.release.releaseId
-            runCatching { installPermissionLauncher.launch(UpdateInstaller.permissionIntent(context)) }
+            runCatching {
+                try {
+                    installPermissionLauncher.launch(UpdateInstaller.permissionIntent(context))
+                } catch (_: android.content.ActivityNotFoundException) {
+                    installPermissionLauncher.launch(Intent(Settings.ACTION_SECURITY_SETTINGS))
+                }
+            }
                 .onFailure { error ->
                     permissionInstallId = 0L
-                    AppLog.write("INTENT", "${error.javaClass.simpleName}:${error.message.orEmpty()}")
-                    installLaunchError = "系统没有可用的未知来源安装设置入口"
+                    AppLog.write("UPDATE", "stage=permission reason=${error.javaClass.simpleName}")
+                    installLaunchError = "手表未提供安装授权入口，请通过配套工具安装 APK"
                 }
         }
     }
@@ -423,12 +431,6 @@ class MainActivity : ComponentActivity() {
             // Clearing this effect's key while showSnackbar is suspended would
             // cancel the display. Also avoid consuming a newer pending message.
             vm.consumeMessage(message)
-        }
-    }
-    LaunchedEffect(installLaunchError) {
-        installLaunchError?.let {
-            snackbar.showSnackbar(it)
-            installLaunchError = null
         }
     }
     LaunchedEffect(chrome.updateState, pendingAutomaticInstallId) {
@@ -612,6 +614,12 @@ class MainActivity : ComponentActivity() {
             confirmButton = { TextButton(dismiss) { Text("知道了") } },
         )
     }
+    else if (installLaunchError != null) WatchDialog(
+        onDismissRequest = { installLaunchError = null },
+        title = { Text("无法安装更新") },
+        text = { Text(installLaunchError.orEmpty()) },
+        confirmButton = { TextButton({ installLaunchError = null }) { Text("知道了") } },
+    )
     else if (automaticUpdate is UpdateUiState.Downloading) WatchDialog(
         onDismissRequest = {},
         title = { Text("正在更新") },
@@ -1509,7 +1517,7 @@ private fun decodeServerQrImage(value: String) = runCatching {
             "sequential" to "顺序播放",
             "repeat_one" to "单曲循环",
             "loop_all" to "列表循环",
-            "shuffle" to "随机播放",
+            "shuffle" to "随机列表",
         ),
         { vm.setPlayMode(it); onDismiss() },
         onDismiss,
@@ -1762,7 +1770,7 @@ private fun decodeServerQrImage(value: String) = runCatching {
     if (showModeDialog) SettingsSelectionSheet(
         "播放顺序",
         playMode,
-        listOf("sequential" to "顺序播放", "repeat_one" to "单曲循环", "loop_all" to "列表循环", "shuffle" to "随机播放"),
+        listOf("sequential" to "顺序播放", "repeat_one" to "单曲循环", "loop_all" to "列表循环", "shuffle" to "随机列表"),
         { vm.setPlayMode(it); showModeDialog = false },
     ) { showModeDialog = false }
     if (showSleepDialog) {

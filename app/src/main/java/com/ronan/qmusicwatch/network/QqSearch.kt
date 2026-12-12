@@ -22,26 +22,27 @@ internal fun parseQqSearchPage(
     val invalid = "QQ 音乐搜索结果格式已变化，请重试"
     requireQqDataSuccess(data, "搜索")
     val body = data["body"] as? JsonObject ?: throw QqResponseException(invalid)
-    val bucket = body[kind.modernKey] ?: body[kind.legacyKey]
-    val legacy = bucket as? JsonObject
-    val items = (bucket as? JsonArray) ?: legacy?.get("list") as? JsonArray
-        ?: throw QqResponseException(invalid)
+    val (items, legacy) = listOf(kind.modernKey, kind.legacyKey).firstNotNullOfOrNull { key ->
+        when (val bucket = body[key]) {
+            is JsonArray -> bucket to null
+            is JsonObject -> (bucket["list"] as? JsonArray)?.let { it to bucket }
+            else -> null
+        }
+    } ?: throw QqResponseException(invalid)
     val meta = data["meta"] as? JsonObject
-    val nextPage = if (meta?.containsKey("nextpage") == true) {
-        val next = (meta["nextpage"] as? JsonPrimitive)?.intOrNull ?: throw QqResponseException(invalid)
-        when {
-            next == -1 || next == 0 -> null
-            next > page -> next
-            else -> throw QqResponseException("QQ 音乐返回了无效的搜索分页")
-        }
-    } else {
-        fun JsonObject?.nonNegative(vararg keys: String): Int? = keys.firstNotNullOfOrNull { key ->
-            (this?.get(key) as? JsonPrimitive)?.intOrNull?.takeIf { it >= 0 }
-        }
-        val total = meta.nonNegative("sum", "total", "total_num") ?: legacy.nonNegative("totalnum", "total")
-            ?: throw QqResponseException(invalid)
-        val pageSize = meta.nonNegative("perpage")?.takeIf { it > 0 } ?: QQ_SEARCH_PAGE_SIZE
-        if ((page - 1L) * pageSize + items.size < total) page + 1 else null
+    fun JsonObject?.number(vararg keys: String): Int? = keys.firstNotNullOfOrNull { key ->
+        (this?.get(key) as? JsonPrimitive)?.intOrNull
+    }
+    val next = meta.number("nextpage", "nextPage", "next_page")
+    val total = (meta.number("sum", "total", "total_num") ?: legacy.number("totalnum", "total"))
+        ?.takeIf { it >= 0 }
+    val pageSize = meta.number("perpage", "per_page")?.takeIf { it > 0 } ?: QQ_SEARCH_PAGE_SIZE
+    val nextPage = when {
+        next == -1 || next == 0 || page == Int.MAX_VALUE -> null
+        next != null && next > page -> next
+        total != null -> if ((page - 1L) * pageSize + items.size < total) page + 1 else null
+        items.size >= pageSize -> page + 1
+        else -> null
     }
     if (items.isEmpty() && nextPage != null) throw QqResponseException("QQ 音乐未完整返回搜索结果")
     return QqSearchPage(items, nextPage?.toString())

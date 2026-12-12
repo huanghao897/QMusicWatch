@@ -110,12 +110,11 @@ internal fun qualityFallbackMessage(preferred: String, resolved: String): String
     else -> "${qualityLabel(preferred)}不可用，已自动使用${qualityLabel(resolved)}"
 }
 
-internal fun nextQueueIndex(size: Int, current: Int, delta: Int, mode: String, ended: Boolean, shuffled: Int = -1): Int = when {
+internal fun nextQueueIndex(size: Int, current: Int, delta: Int, mode: String, ended: Boolean): Int = when {
     size <= 0 -> -1
     ended && mode == "repeat_one" -> current.coerceIn(0, size - 1)
-    mode == "shuffle" -> shuffled.takeIf { it in 0 until size && it != current } ?: current
     current + delta in 0 until size -> current + delta
-    mode == "loop_all" -> if (delta > 0) 0 else size - 1
+    mode == "loop_all" || mode == "shuffle" -> if (delta > 0) 0 else size - 1
     else -> -1
 }
 
@@ -171,6 +170,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val deviceVolume = graph.playback.deviceVolume
     private val _queue = MutableStateFlow<List<Track>>(emptyList())
     val queue = _queue.asStateFlow()
+    private var shuffleRounds: ShuffleRounds? = null
+    private fun activeOrder() = QueueOrder(_queue.value, shuffleRounds)
+    private fun applyOrder(order: QueueOrder, trackId: String?) {
+        shuffleRounds = order.shuffle
+        _queue.value = order.tracks
+        _queueIndex.value = order.tracks.indexOfFirst { it.id == trackId }
+    }
     private val _queueIndex = MutableStateFlow(-1)
     val queueIndex = _queueIndex.asStateFlow()
     private val _queueReversed = MutableStateFlow(false)
@@ -274,7 +280,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 runCatching { json.decodeFromString<PlaybackSnapshot>(rawSnapshot) }.getOrNull()
             }
             snapshot?.takeIf { it.belongsToAccount(owner) && generation == sessionGeneration }?.let { snapshot ->
-                _queue.value = snapshot.queue.distinctBy(Track::id)
+                val mode = graph.settings.playMode.first()
+                if (generation != sessionGeneration || _state.value.currentTrack != null) return@let
+                val saved = QueueOrder(snapshot.queue.distinctBy(Track::id), snapshot.shuffle)
+                applyOrder(saved.inMode(mode, snapshot.track?.id), snapshot.track?.id)
                 _queueReversed.value = snapshot.queueReversed
                 restoredPosition = snapshot.positionMs
                 restoredTrackId = snapshot.track?.id
@@ -441,7 +450,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 ?: snapshotQueue.firstOrNull { it.id == mediaId }
                 ?: return@launch
             if (graph.playback.currentMediaId() != mediaId || graph.playback.currentUri() != uri) return@launch
-            if (snapshotQueue.isNotEmpty()) _queue.value = snapshotQueue
+            if (snapshotQueue.isNotEmpty()) applyOrder(QueueOrder(snapshotQueue, snapshot?.shuffle), mediaId)
             _queueIndex.value = _queue.value.indexOfFirst { it.id == mediaId }
             val matchingSnapshot = snapshot?.takeIf { it.track?.id == mediaId && it.streamUrl == uri }
             lastStreamUrl = uri
@@ -616,6 +625,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             clearServiceRecovery()
             graph.playback.stopAndClear()
             pendingQueue = null
+            shuffleRounds = null
             _queue.value = emptyList(); _queueIndex.value = -1; _queueReversed.value = false
             restoredPosition = 0; restoredTrackId = null; lastStreamUrl = ""; lastStreamExpiresAt = 0
             graph.vault.save(session)
@@ -663,6 +673,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         graph.playback.stopAndClear(); graph.vault.clear(); currentSession = null
         graph.presence.accountChanged()
         pendingQueue = null
+        shuffleRounds = null
         _queue.value = emptyList(); _queueIndex.value = -1; _queueReversed.value = false
         restoredPosition = 0; restoredTrackId = null; lastStreamUrl = ""; lastStreamExpiresAt = 0
         val logoutGeneration = sessionGeneration
@@ -860,25 +871,36 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun search(query: String, type: String, loadMore: Boolean = false) {
         val term = query.trim().takeIf(String::isNotEmpty) ?: return
-        val append = loadMore && _state.value.searchQuery == term && _state.value.searchType == type
+        val sameQuery = _state.value.searchQuery == term && _state.value.searchType == type
+        val append = loadMore && sameQuery
         val cursor = _state.value.searchCursor.takeIf { append } ?: if (loadMore) return else null
-        if (append && searchJob?.isActive == true) return
+        if (sameQuery && searchJob?.isActive == true) return
         searchJob?.cancel()
         searchJob = viewModelScope.launch {
             _state.update { state -> state.copy(
                 searchLoading = true, searchType = type, searchQuery = term, searchCursor = cursor, searchError = null,
-                searchTracks = if (append) state.searchTracks else emptyList(),
-                searchCollections = if (append) state.searchCollections else emptyList(),
+                searchTracks = if (sameQuery) state.searchTracks else emptyList(),
+                searchCollections = if (sameQuery) state.searchCollections else emptyList(),
             ) }
             try {
-                if (!append) graph.settings.addSearchHistory(term)
+                if (!append) {
+                    try { graph.settings.addSearchHistory(term) }
+                    catch (_: java.io.IOException) { AppLog.write("SEARCH", "history unavailable") }
+                }
                 val (tracks, collections, next) = if (type == "track") graph.api.searchTracks(term, cursor).let { Triple(it.items, emptyList<MusicCollection>(), it.nextCursor) }
                 else graph.api.searchCollections(type, term, cursor).let { Triple(emptyList<Track>(), it.items, it.nextCursor) }
                 _state.update { state -> state.copy(searchTracks = (if (append) state.searchTracks + tracks else tracks).distinctBy(Track::id), searchCollections = (if (append) state.searchCollections + collections else collections).distinctBy(MusicCollection::id), searchCursor = next, searchLoading = false) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                _state.update { it.copy(searchLoading = false, searchError = if (append) "下一页加载失败" else "搜索失败，点击重试") }
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                val message = when {
+                    append -> "下一页加载失败"
+                    error is java.io.IOException -> "网络异常，点击重试"
+                    error is QqBusinessException -> "搜索服务暂不可用，点击重试"
+                    else -> "搜索失败，点击重试"
+                }
+                _state.update { it.copy(searchLoading = false, searchError = message) }
                 AppLog.write("SEARCH", "category=$type failed=${error.javaClass.simpleName}")
             }
         }
@@ -1025,8 +1047,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }.onSuccess { file -> _state.update { it.copy(updateState = UpdateUiState.Ready(release, file.absolutePath), message = "更新已校验，正在打开安装器") } }
                 .onFailure { error ->
                     if (error !is CancellationException) {
-                        val message = error.message ?: "更新下载失败"
-                        _state.update { it.copy(updateState = UpdateUiState.Error(message, release), message = "更新失败：$message") }
+                        val verifying = _state.value.updateState is UpdateUiState.Verifying
+                        val stage = if (verifying) "校验" else "下载"
+                        val reason = when (error) {
+                            is java.io.InterruptedIOException -> "网络超时，请稍后重试"
+                            is java.net.UnknownHostException -> "无法连接更新服务"
+                            is java.io.IOException -> "连接或存储异常，请检查网络及剩余空间"
+                            else -> error.message ?: "请稍后重试"
+                        }
+                        AppLog.write("UPDATE", "stage=$stage release=${release.releaseId} reason=${error.javaClass.simpleName}")
+                        val message = "${stage}失败：$reason"
+                        _state.update { it.copy(updateState = UpdateUiState.Error(message, release), message = message) }
                     }
                 }
         }
@@ -1062,13 +1093,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(updateState = UpdateUiState.Verifying(release)) }
         runCatching { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { graph.updates.verifyDownloadedApk(file, release) }; file }
             .onSuccess { verified -> _state.update { it.copy(updateState = UpdateUiState.Ready(release, verified.absolutePath)) }; onReady(verified) }
-            .onFailure { error -> _state.update { it.copy(updateState = UpdateUiState.Error(error.message ?: "安装包校验失败", release)) } }
+            .onFailure { error ->
+                if (error is CancellationException) throw error
+                AppLog.write("UPDATE", "stage=preinstall release=${release.releaseId} reason=${error.javaClass.simpleName}")
+                val message = "安装前校验失败：" + if (error is java.io.IOException) "无法读取安装包" else (error.message ?: "请重新下载")
+                _state.update { it.copy(updateState = UpdateUiState.Error(message, release), message = message) }
+            }
     }
     fun requestPlay(
         track: Track,
         allowSpeaker: Boolean = false,
         sourceQueue: List<Track>? = null,
         forceFreshStream: Boolean = false,
+    ) = startTrack(track, allowSpeaker, sourceQueue, forceFreshStream)
+
+    private fun startTrack(
+        track: Track, allowSpeaker: Boolean, sourceQueue: List<Track>? = null,
+        forceFreshStream: Boolean = false, step: QueueStep? = null, before: QueueOrder? = null,
     ) {
         clearServiceRecovery()
         qualitySwitchJob?.cancel(); qualitySwitchJob = null
@@ -1107,12 +1148,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             issuedExpiresAt = stream?.expiresAt ?: Long.MAX_VALUE
             issuedQuality = stream?.quality ?: local?.quality ?: requestedQuality
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            sourceQueue?.takeIf(List<Track>::isNotEmpty)?.let { source ->
-                _queue.value = source.distinctBy(Track::id)
-                _queueReversed.value = false
+            val mode = graph.settings.playMode.first()
+            if (step != null && before != activeOrder()) {
+                _state.update { it.copy(playbackLoading = false) }
+                return@launch
             }
-            if (_queue.value.none { it.id == track.id }) _queue.value = _queue.value + track
-            _queueIndex.value = _queue.value.indexOfFirst { it.id == track.id }
+            val fresh = sourceQueue?.takeIf(List<Track>::isNotEmpty)
+            if (fresh != null) _queueReversed.value = false
+            val order = fresh?.let { QueueOrder(it.distinctBy(Track::id)) } ?: step?.order ?: activeOrder()
+            val withTrack = if (order.tracks.none { it.id == track.id }) order.copy(tracks = order.tracks + track) else order
+            applyOrder(withTrack.inMode(mode, track.id), track.id)
             pendingQueue = null
             lastStreamUrl = issuedUrl
             lastStreamExpiresAt = issuedExpiresAt
@@ -1489,7 +1534,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         graph.settings.setHeadphoneWarning(value)
     }
     fun setAutoOpenPlayer(value: Boolean) = viewModelScope.launch { graph.settings.setAutoOpenPlayer(value) }
-    fun setPlayMode(value: String) = viewModelScope.launch { graph.settings.setPlayMode(value) }
+    fun setPlayMode(value: String) = viewModelScope.launch {
+        graph.settings.setPlayMode(value)
+        val current = _state.value.currentTrack?.id
+        val order = activeOrder()
+        val changed = order.inMode(value, current)
+        if (changed != order) {
+            applyOrder(changed, current)
+            persistSnapshotNow(playbackPositionForSnapshot())
+        }
+    }
     fun setLyricSize(value: String) = viewModelScope.launch { graph.settings.setLyricSize(value) }
     fun setLyricTranslation(value: Boolean) = viewModelScope.launch { graph.settings.setLyricTranslation(value) }
     fun setLyricOriginal(value: Boolean) = viewModelScope.launch { graph.settings.setLyricOriginal(value) }
@@ -1532,7 +1586,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _queueIndex.value = _state.value.currentTrack?.let { playing -> items.indexOfFirst { it.id == playing.id } } ?: -1
         persistSnapshot()
     }
-    fun clearQueue() { _queue.value = emptyList(); _queueIndex.value = -1; persistSnapshot() }
+    fun clearQueue() { applyOrder(QueueOrder(emptyList()), null); persistSnapshot() }
     fun removeQueueDuplicates() {
         val before = _queue.value.size
         _queue.value = _queue.value.distinctBy(Track::id)
@@ -1562,10 +1616,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun playAdjacent(delta: Int, ended: Boolean) {
         viewModelScope.launch {
             val mode = graph.settings.playMode.first()
-            if (_queue.value.isEmpty()) return@launch
-            val random = if (mode == "shuffle" && _queue.value.size > 1) _queue.value.indices.filter { it != _queueIndex.value }.random() else -1
-            val target = nextQueueIndex(_queue.value.size, _queueIndex.value, delta, mode, ended, random)
-            if (target >= 0) playQueueItem(target)
+            val before = activeOrder()
+            val step = before.step(_state.value.currentTrack?.id, delta, mode, ended) ?: return@launch
+            startTrack(step.order.tracks[step.index], true, step = step, before = before)
         }
     }
     fun saveQueueAsPlaylist(title: String) = viewModelScope.launch {
@@ -1694,6 +1747,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     streamExpiresAt,
                     streamQuality,
                     owner,
+                    shuffleRounds,
                 ),
             )
         }

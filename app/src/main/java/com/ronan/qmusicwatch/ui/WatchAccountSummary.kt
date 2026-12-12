@@ -6,6 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -33,9 +34,12 @@ internal fun WatchAccountSummary(
     val active = profile?.isVipActive() == true
     val expiry = normalizeEpochSeconds(profile?.vipExpireAt)
         ?.takeIf { profile?.isVip != false }
-    val expiryText = remember(expiry) {
+    val expiryText = remember(expiry, active) {
         expiry?.let {
-            "到期 ${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(Date(it * 1_000L))}"
+            val date = Date(it * 1_000L)
+            val day = SimpleDateFormat("yyyy年M月d日", Locale.CHINA).format(date)
+            val clock = SimpleDateFormat("HH:mm", Locale.CHINA).format(date)
+            day to "$clock ${if (active) "到期" else "已到期"}"
         }
     }
     val status = signedOutHint ?: when {
@@ -62,10 +66,21 @@ internal fun WatchAccountSummary(
             }
         }
         if (signedOutHint == null && expiryText != null) {
-            // Give the actual date and time the entire watch chord, not the
-            // remaining width beside the avatar. System large text can wrap.
-            Text(expiryText, Modifier.fillMaxWidth(), color = WatchTextSecondary,
-                fontSize = dimensions.secondarySp.sp, textAlign = TextAlign.Center)
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val density = LocalDensity.current
+                val (day, clock) = expiryText
+                // Keep the date and time intact. Never wrap between digits, even
+                // when the avatar row leaves only a narrow chord on a round watch.
+                // Font scaling is non-linear: scale a single glyph, not the entire screen.
+                val preferred = dimensions.secondarySp.sp
+                val oneLine = with(density) { preferred.toDp() * 16f <= maxWidth }
+                val size = with(density) { minOf(preferred.value, (maxWidth / 9.5f).toSp().value).sp }
+                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(if (oneLine) "$day  $clock" else day, Modifier.fillMaxWidth(),
+                        color = WatchTextSecondary, fontSize = size, textAlign = TextAlign.Center, maxLines = 1)
+                    if (!oneLine) Text(clock, color = WatchTextSecondary, fontSize = size, maxLines = 1)
+                }
+            }
         }
     }
 }

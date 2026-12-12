@@ -32,6 +32,8 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
@@ -69,8 +71,10 @@ private suspend fun LazyListState.followLine(index: Int, height: Int, duration: 
     val visible = layout.visibleItemsInfo.firstOrNull { it.index == index }
     val target = -lyricCenterScrollOffset(layout.viewportStartOffset, layout.viewportEndOffset, height)
     if (visible == null) {
-        // Jump over off-screen pages on a seek, never fly through hundreds of lines.
-        scrollToItem(index, -target)
+        // LazyList resolves variable-height translated rows while animating and
+        // bounds the work on very long jumps. Only initial layout / motion-off snaps.
+        if (duration == 0) scrollToItem(index, -target)
+        else animateScrollToItem(index, -target)
         return
     }
     val distance = (visible.offset - target).toFloat()
@@ -121,7 +125,7 @@ internal fun WatchLyrics(
     var settledTick by remember(list) { mutableIntStateOf(rotaryTick) }
     var browsing by remember(list) { mutableStateOf(false) }
     val manual = timed && !locked && (dragged || browsing || rotaryTick != settledTick)
-    LaunchedEffect(dragged, rotaryTick, locked) {
+    LaunchedEffect(dragged, rotaryTick, locked, browsing) {
         if (!manual) {
             settledTick = rotaryTick
             browsing = false
@@ -192,7 +196,7 @@ internal fun WatchLyrics(
                 val translation = line.translation?.takeIf { translated }
                 val primary = if (original) line.text else translation ?: line.text
                 val next = lines.getOrNull(index + 1)?.timeMs ?: (line.timeMs + 4_000)
-                val synced = !manual && index == active && animation != "off"
+                val singing = timed && index == active
                 val action = if (line.timeMs >= 0) Modifier.combinedClickable(
                     onClick = onReveal, onLongClickLabel = "跳转到 ${lyricTime(line.timeMs)}",
                     onLongClick = {
@@ -205,6 +209,7 @@ internal fun WatchLyrics(
                 Column(
                     Modifier.fillMaxWidth().height(rowHeight(line))
                         .then(if (locked) Modifier else action)
+                        .semantics { selected = singing }
                         .graphicsLayer {
                             val layout = list.layoutInfo
                             val item = layout.visibleItemsInfo.firstOrNull { it.index == index }
@@ -219,15 +224,16 @@ internal fun WatchLyrics(
                             if (!centered) translationX = (1f - limit) * size.width * .5f
                             scaleX = scale
                             scaleY = scale
-                            alpha = motion.opacity(intensity, distance, viewport.toFloat())
+                            alpha = if (singing) 1f else motion.opacity(intensity, distance, viewport.toFloat())
                         },
                     verticalArrangement = Arrangement.Center,
                 ) {
                     LyricText(
                         primary, measurer, mainSp, centered,
                         releaseMs = if (motion.continuous) motion.duration else 0,
-                        progress = if (synced) ({
-                            lyricRenderProgress(line, clock.longValue + offset, next)
+                        progress = if (singing) ({
+                            if (manual || animation == "off") 1f
+                            else lyricRenderProgress(line, clock.longValue + offset, next)
                         }) else null,
                     )
                     if (showOriginal && translation != null) {
@@ -248,16 +254,20 @@ internal fun WatchLyrics(
         val time = lines.getOrNull(focus)?.timeMs ?: -1L
         AnimatedVisibility(
             visible = manual && time >= 0,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (round) 12.dp else 9.dp),
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (round) maxHeight * .13f else 7.dp),
             enter = fadeIn(tween(120)), exit = fadeOut(tween(100)),
         ) {
             Row(
-                Modifier.background(Color(0xFF152533), CircleShape).padding(horizontal = 10.dp, vertical = 3.dp),
+                Modifier.heightIn(min = 32.dp).background(Color(0xFF152533), CircleShape)
+                    .clickable(onClickLabel = "回到当前歌词") {
+                        browsing = false
+                        settledTick = rotaryTick
+                    }.padding(horizontal = 9.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                Box(Modifier.size(4.dp).background(WatchAccent, CircleShape))
-                Text(lyricTime(time), color = WatchAccent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                Text(lyricTime(time), color = WatchTextSecondary, fontSize = 10.sp, maxLines = 1)
+                Text("回到当前", color = WatchAccent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
             }
         }
     }

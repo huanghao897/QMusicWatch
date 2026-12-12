@@ -61,6 +61,12 @@ data class QualityResolution(
     val queueReversed: Boolean = false,
     val streamUrl: String = "", val streamExpiresAt: Long = 0, val quality: String = "standard",
     val ownerAccountId: String = "",
+    val shuffle: ShuffleRounds? = null,
+)
+@Serializable data class ShuffleRounds(
+    val original: List<String>,
+    val previous: List<String> = emptyList(),
+    val next: List<String> = emptyList(),
 )
 fun PlaybackSnapshot.belongsToAccount(accountId: String?): Boolean = accountId != null && ownerAccountId == accountId
 @Serializable data class UserProfile(

@@ -1,5 +1,15 @@
 # QMusic Watch checklist
 
+## 手表交互与可靠性
+
+- [x] SearchParserTest / ApiClientAuthRobolectricTest：可用结果不因分页缺项丢失，重试不刷新登录。
+- [x] WatchLyricsRobolectricTest：浏览时能找到当前行，点回与自动归位不跳播放进度。
+- [x] WatchLayoutRobolectricTest：会员时间分组、窄屏及大字无省略。
+- [x] QueueTest / PlaybackSettingsRobolectricTest：随机顺序可见、循环洗牌、原序恢复。
+- [x] UpdateManagerTest：验证中断续传、校验和安装兼容；构建、验签，不发布。
+
+回归：408 项 JVM / Robolectric 测试通过，Release lint 无错误。线上旧版更新入口可取到与发布记录一致的 APK；备用安装入口采用模拟系统行为验证，仍需华为手表实测。
+
 ## 使用统计
 
 - [x] 同意状态与上传：未同意零请求，撤回可重试；验证 PresenceTest、SettingsStoreTest。

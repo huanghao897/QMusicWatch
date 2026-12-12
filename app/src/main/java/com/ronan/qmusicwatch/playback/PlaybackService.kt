@@ -31,7 +31,7 @@ import okhttp3.OkHttpClient
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
 import com.ronan.qmusicwatch.QMusicApplication
-import com.ronan.qmusicwatch.nextQueueIndex
+import com.ronan.qmusicwatch.QueueOrder
 import com.ronan.qmusicwatch.data.AppLog
 import com.ronan.qmusicwatch.data.RecentEntity
 import com.ronan.qmusicwatch.download.cachedArtworkFile
@@ -791,11 +791,9 @@ class PlaybackService : MediaSessionService() {
         val queue = snapshot.queue.distinctBy { it.id }
         if (queue.isEmpty()) return false
         val currentId = withContext(Dispatchers.Main) { player.currentMediaItem?.mediaId } ?: snapshot.track?.id
-        val current = queue.indexOfFirst { it.id == currentId }
         val mode = graph.settings.playMode.first()
-        val shuffled = if (mode == "shuffle" && queue.size > 1) queue.indices.filter { it != current }.random() else -1
-        val targetIndex = nextQueueIndex(queue.size, current, delta, mode, ended = ended, shuffled = shuffled)
-        val track = queue.getOrNull(targetIndex) ?: return false
+        val step = QueueOrder(queue, snapshot.shuffle).step(currentId, delta, mode, ended) ?: return false
+        val track = step.order.tracks[step.index]
         val local = graph.db.downloads().find(track.id, owner)?.takeIf { it.status == "complete" && File(it.filePath).exists() }
         val preferredQuality = graph.settings.quality.first()
         // Network and local lookups happen outside the snapshot lock; the commit
@@ -805,13 +803,22 @@ class PlaybackService : MediaSessionService() {
             ?: stream?.url ?: error("未获取到播放地址")
         val artwork = local?.let { cachedArtworkFile(it.filePath).takeIf(File::exists)?.let { cover -> android.net.Uri.fromFile(cover).toString() } } ?: track.artworkUrl
         val committed = snapshotMutex.withLock {
-            val latest = readPlaybackSnapshot(graph)
-            if (!latest.belongsToAccount(owner) || latest.track?.id != currentId) return@withLock false
-            graph.settings.setPlaybackSnapshot(json.encodeToString(latest.copy(
-                track = track, positionMs = 0, streamUrl = uri,
-                streamExpiresAt = stream?.expiresAt ?: Long.MAX_VALUE, quality = stream?.quality ?: local?.quality ?: preferredQuality,
-            )))
-            true
+            if (graph.settings.playMode.first() != mode) return@withLock false
+            var applied = false
+            graph.settings.updatePlaybackSnapshot { raw ->
+                val latest = runCatching { json.decodeFromString<PlaybackSnapshot>(raw) }.getOrNull()
+                if (latest == null || !latest.belongsToAccount(owner) || latest.track?.id != currentId ||
+                    latest.queue != snapshot.queue || latest.shuffle != snapshot.shuffle
+                ) return@updatePlaybackSnapshot raw
+                applied = true
+                json.encodeToString(latest.copy(
+                    track = track, positionMs = 0, streamUrl = uri,
+                    queue = step.order.tracks, shuffle = step.order.shuffle,
+                    streamExpiresAt = stream?.expiresAt ?: Long.MAX_VALUE,
+                    quality = stream?.quality ?: local?.quality ?: preferredQuality,
+                ))
+            }
+            applied
         }
         if (!committed) return false
         graph.db.recent().upsert(RecentEntity(track.id, owner, track.title, track.artists.joinToString(" / "), track.album, track.artworkUrl, System.currentTimeMillis()))

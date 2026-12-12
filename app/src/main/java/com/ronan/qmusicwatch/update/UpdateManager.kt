@@ -18,6 +18,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.delay
+import kotlin.coroutines.coroutineContext
+import com.ronan.qmusicwatch.data.AppLog
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -176,6 +179,23 @@ class UpdateManager(
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
         onVerifying: () -> Unit,
     ): File = withContext(ioDispatcher) { artifactMutex.withLock {
+        try {
+            downloadAttempt(release, onProgress, onVerifying)
+        } catch (error: java.io.IOException) {
+            coroutineContext.ensureActive()
+            if (error !is java.io.InterruptedIOException && error !is java.io.EOFException &&
+                error !is java.net.SocketException && error !is java.net.UnknownHostException &&
+                error !is java.net.ProtocolException
+            ) throw error
+            AppLog.write("UPDATE", "stage=download retry=1 reason=${error.javaClass.simpleName}")
+            delay(700)
+            downloadAttempt(release, onProgress, onVerifying)
+        }
+    } }
+
+    private suspend fun downloadAttempt(
+        release: ControlUpdate, onProgress: (Long, Long) -> Unit, onVerifying: () -> Unit,
+    ): File {
         coroutineContext.ensureActive()
         validateReleaseForDownload(release)
         val directory = updateDirectory()
@@ -185,7 +205,7 @@ class UpdateManager(
         if (artifacts.ready.exists()) {
             if (runCatching { verifyDownloadedApk(artifacts.ready, release) }.isSuccess) {
                 cleanupOtherArtifacts(directory, setOf(artifacts.ready))
-                return@withContext artifacts.ready
+                return artifacts.ready
             }
             artifacts.ready.delete()
         }
@@ -198,7 +218,7 @@ class UpdateManager(
                 .getOrNull()
             if (promoted != null) {
                 cleanupOtherArtifacts(directory, setOf(promoted))
-                return@withContext promoted
+                return promoted
             }
             discardPartial(artifacts)
             partialBytes = 0
@@ -302,12 +322,11 @@ class UpdateManager(
                     throw error
                 }
                 cleanupOtherArtifacts(directory, setOf(ready))
-                return@withContext ready
+                return ready
             }
             if (retriedFromStart && !artifacts.part.exists()) continue
         }
-        @Suppress("UNREACHABLE_CODE") error("更新下载失败")
-    } }
+    }
 
     private fun validateReleaseForDownload(release: ControlUpdate) {
         require(release.hasUpdate) { "没有可下载的新版本" }
@@ -349,9 +368,16 @@ class UpdateManager(
         onVerifying: () -> Unit,
     ): File {
         onVerifying()
-        verifyDownloadedApk(artifacts.part, release)
+        // Some vendor package parsers reject non-.apk paths. This directory is
+        // private and locked; no file is returned (including on recovery) until verified.
         artifacts.ready.delete()
         if (!artifacts.part.renameTo(artifacts.ready)) error("无法完成安装包写入")
+        try {
+            verifyDownloadedApk(artifacts.ready, release)
+        } catch (failure: Throwable) {
+            artifacts.ready.delete()
+            throw failure
+        }
         artifacts.metadata.delete()
         return artifacts.ready
     }
@@ -432,11 +458,31 @@ class UpdateManager(
 
 object UpdateInstaller {
     fun canInstallPackages(context: Context): Boolean =
-        Build.VERSION.SDK_INT < 26 || context.packageManager.canRequestPackageInstalls()
+        Build.VERSION.SDK_INT < 26 || try {
+            context.packageManager.canRequestPackageInstalls()
+        } catch (_: RuntimeException) {
+            // Vendor ROMs may omit this package-manager operation. Never assume permission.
+            false
+        }
 
     fun permissionIntent(context: Context): Intent = if (Build.VERSION.SDK_INT >= 26) {
         Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
     } else Intent(Settings.ACTION_SECURITY_SETTINGS)
+
+    @Suppress("DEPRECATION")
+    fun launch(context: Context, apk: File) {
+        val intent = installIntent(context, apk)
+        try {
+            context.startActivity(intent)
+        } catch (_: android.content.ActivityNotFoundException) {
+            // Some vendor installers only register the dedicated install action.
+            // Both paths use the same read-only content URI and system confirmation.
+            context.startActivity(Intent(intent).apply {
+                action = Intent.ACTION_INSTALL_PACKAGE
+                setData(intent.data)
+            })
+        }
+    }
 
     fun installIntent(context: Context, apk: File): Intent {
         require(apk.isFile) { "安装包不存在" }

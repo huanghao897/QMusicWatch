@@ -423,6 +423,35 @@ class PlaybackSettingsRobolectricTest {
         assertTrue(streamRequests.isEmpty())
     }
 
+    @Test fun selectingShuffleOnlyReordersTheQueueAndRestoresItsOriginalOrder() = runBlocking {
+        val source = List(8) { track.copy(id = "song-$it") }
+        val current = source[4]
+        app.settings.setPlayMode("sequential")
+        app.settings.setPlaybackSnapshot(Json.encodeToString(PlaybackSnapshot(
+            track = current, queue = source, positionMs = 34_567, ownerAccountId = "test-owner"
+        )))
+        val vm = viewModel()
+        awaitCondition { vm.queue.value == source }
+        val enable = vm.setPlayMode("shuffle")
+        awaitCondition { enable.isCompleted }
+        enable.join()
+        val shuffled = vm.queue.value
+        assertEquals(current, shuffled.first())
+        assertEquals(source.toSet(), shuffled.toSet())
+        val saved = Json.decodeFromString<PlaybackSnapshot>(app.settings.playbackSnapshot.first())
+        assertEquals(34_567L, saved.positionMs)
+        assertEquals(shuffled, saved.queue)
+        assertEquals(source.map(Track::id), saved.shuffle?.original)
+        vm.enqueueNext(source[0])
+        assertEquals(source[0], vm.queue.value[1])
+        val disable = vm.setPlayMode("sequential")
+        awaitCondition { disable.isCompleted }
+        disable.join()
+        assertEquals(source, vm.queue.value)
+        assertEquals(4, vm.queueIndex.value)
+        assertTrue(streamRequests.isEmpty())
+    }
+
     @Test fun foregroundSkipUsesSavedLoopModeWithoutAnIndividualCollector() = runBlocking {
         val other = track.copy(id = "003OUlho2HcRHC", title = "Other")
         app.settings.setPlayMode("loop_all")
@@ -607,7 +636,7 @@ class PlaybackSettingsRobolectricTest {
         assertNull(vm.state.value.searchError)
         assertNull(vm.state.value.searchCursor)
         assertEquals(listOf(track.id, secondId), vm.state.value.searchTracks.map(Track::id))
-        assertEquals(3, calls.size)
+        assertEquals(4, calls.size) // first page, failed second page plus one retry, then manual retry
         assertTrue(calls.drop(1).all { it.contains("\"page_num\":2") })
     }
 

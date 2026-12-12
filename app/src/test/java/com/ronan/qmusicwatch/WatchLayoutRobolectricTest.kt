@@ -168,13 +168,27 @@ class WatchLayoutRobolectricTest {
             }
         }
         val membership = compose.onNodeWithText(name).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-        val date = compose.onNodeWithText("到期 $text").assertIsDisplayed()
+        val date = compose.onNodeWithText("2099年11月12日").assertIsDisplayed()
+        val clock = compose.onNodeWithText("20:07 到期").assertIsDisplayed()
+        assertTrue(clock.fetchSemanticsNode().boundsInRoot.top >= date.fetchSemanticsNode().boundsInRoot.bottom - 1f)
         val dateBounds = date.fetchSemanticsNode().boundsInRoot
         assertTrue("The expiry date must not share the member row's width", dateBounds.width > membership.width)
         assertTrue(dateBounds.top >= membership.bottom)
         val layout = mutableListOf<TextLayoutResult>()
         date.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layout) }
         assertFalse("The real date and time have to fit without ellipsis", layout.single().hasVisualOverflow)
+    }
+
+    @Test fun squareWatchUsesOneLineWhenTheCompleteDateAndTimeFit() {
+        val time = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).parse("2099-11-12 20:07")!!.time
+        compose.setContent {
+            QMusicWatchTheme("compact", true) {
+                WatchAccountSummary("音乐用户", UserProfile(isVip = true, vipExpireAt = time), true, null) {
+                    Box(Modifier.size(42.dp))
+                }
+            }
+        }
+        compose.onNodeWithText("2099年11月12日  20:07 到期").assertIsDisplayed()
     }
 
     @Test fun squareWatchShowsTheCompleteVipDateWithLargeFont() = checkVipDateWithLargeFont()

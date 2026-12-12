@@ -85,6 +85,22 @@ class WatchLyricsRobolectricTest {
         compose.onNodeWithText("原文 1").assertDoesNotExist()
     }
 
+    @Test fun manualBrowseKeepsSingingLineSelectedAndCanGlideBackWithoutSeeking() {
+        render()
+        assertCentered(0)
+        compose.runOnIdle { rotary.intValue++ }
+        compose.onNodeWithText("原文 0").assertIsSelected()
+        compose.onNode(hasScrollAction()).performScrollToIndex(10)
+        compose.waitForIdle()
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithText("回到当前").performClick()
+        compose.mainClock.advanceTimeBy(64)
+        compose.onNodeWithText("原文 0").assertDoesNotExist()
+        compose.mainClock.autoAdvance = true
+        assertCentered(0)
+        assertEquals(-1L, seek)
+    }
+
     @Test fun crownScrubReturnsToCurrentLineAfterThreeSecondsWithoutSeeking() {
         render()
         assertCentered(0)

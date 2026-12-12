@@ -43,7 +43,10 @@ class ApiClientAuthRobolectricTest {
     private val otherCookie = "uin=o67890; qqmusic_uin=67890; qm_keyst=other-account-key"
     private val track = Track("00485V8K4InqbZ", "Synthetic song", numericId = 42, mediaMid = "media-mid")
 
-    private data class Call(val request: Request, val key: String, val body: JsonObject, val comm: JsonObject) {
+    private data class Call(
+        val request: Request, val key: String, val body: JsonObject, val comm: JsonObject,
+        val readTimeoutMs: Int, val callTimeoutMs: Long,
+    ) {
         val method get() = body["method"]!!.jsonPrimitive.content
         val param get() = body["param"]!!.jsonObject
     }
@@ -58,7 +61,8 @@ class ApiClientAuthRobolectricTest {
             val request = chain.request()
             val payload = Json.parseToJsonElement(Buffer().apply { request.body!!.writeTo(this) }.readUtf8()).jsonObject
             val key = payload.keys.single { it != "comm" }
-            respond(Call(request, key, payload.getValue(key).jsonObject, payload.getValue("comm").jsonObject))
+            respond(Call(request, key, payload.getValue(key).jsonObject, payload.getValue("comm").jsonObject,
+                chain.readTimeoutMillis(), chain.call().timeout().timeoutNanos() / 1_000_000L))
         }.build()
         client.javaClass.getDeclaredField("http").apply { isAccessible = true }.set(client, http)
         return client
@@ -91,6 +95,8 @@ class ApiClientAuthRobolectricTest {
             val client = api(AtomicReference(cookie), persist = { _, _ -> error("Search must not refresh credentials") }) { call ->
                 assertEquals("u.y.qq.com", call.request.url.host)
                 assertEquals("DoSearchForQQMusicLite", call.method)
+                assertTrue(call.readTimeoutMs > 10_500)
+                assertTrue(call.callTimeoutMs in 10_501L..18_000L)
                 assertEquals("tmeLoginType=-1", call.request.header("Cookie"))
                 assertEquals("qqmusiclight", call.comm.getValue("tmeAppID").jsonPrimitive.content)
                 assertFalse("authst" in call.comm)
@@ -122,6 +128,19 @@ class ApiClientAuthRobolectricTest {
             assertEquals("7039749142", client.searchCollections("playlist", query).items.single().id)
             assertEquals(listOf("7" to "1", "7" to "2", "1" to "1", "2" to "1", "3" to "1"), requests)
         }
+    }
+
+    @Test fun incompleteGuestPageIsRetriedOnceWithoutCredentials() = runBlocking {
+        var attempts = 0
+        val client = api(AtomicReference(staleCookie)) { call ->
+            assertEquals("tmeLoginType=-1", call.request.header("Cookie"))
+            attempts++
+            if (attempts == 1) reply(call) else reply(call, data = Json.parseToJsonElement(
+                """{"body":{"item_song":[{"mid":"fixture-song1","title":"OK"}]}}"""
+            ).jsonObject)
+        }
+        assertEquals("OK", client.searchTracks("fixture").items.single().title)
+        assertEquals(2, attempts)
     }
 
     @Test fun aRejectedSearchDoesNotRenewLoginOrRetryOnTheBrokenLegacyRoute() {

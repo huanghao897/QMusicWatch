@@ -78,7 +78,38 @@ class QueueTest {
         assertEquals(-1, nextQueueIndex(3, 2, 1, "sequential", true))
         assertEquals(0, nextQueueIndex(3, 2, 1, "loop_all", true))
         assertEquals(2, nextQueueIndex(3, 2, 1, "repeat_one", true))
-        assertEquals(1, nextQueueIndex(3, 2, 1, "shuffle", true, 1))
+        assertEquals(0, nextQueueIndex(3, 2, 1, "shuffle", true))
+    }
+
+    @Test fun shuffledQueueIsAStableRoundAndSurvivesRestoreAndGoingBack() {
+        val songs = (0..18).map { Track("s$it", "Song $it") }
+        val random = kotlin.random.Random(17)
+        val first = QueueOrder(songs).inMode("shuffle", "s7", random)
+        assertEquals("s7", first.tracks.first().id)
+        assertEquals(songs.toSet(), first.tracks.toSet())
+        assertEquals(first, first.inMode("shuffle", "s5", random))
+        val saved = PlaybackSnapshot(queue = first.tracks, shuffle = first.shuffle)
+        val restored = Json.decodeFromString<PlaybackSnapshot>(Json.encodeToString(saved))
+        var order = QueueOrder(restored.queue, restored.shuffle)
+        repeat(4) {
+            val previous = order
+            for (i in 0..songs.lastIndex) {
+                assertEquals(i, order.step(order.tracks[(i + 1) % songs.size].id, -1, "shuffle", false, random)
+                    ?.index ?: -1)
+                val next = order.step(order.tracks[i].id, 1, "shuffle", true, random)!!
+                if (i < songs.lastIndex) {
+                    assertEquals(i + 1, next.index)
+                    assertEquals(order, next.order)
+                } else order = next.order
+            }
+            assertEquals(songs.toSet(), order.tracks.toSet())
+            assertEquals(songs.size, order.tracks.size)
+            assertEquals(false, previous.tracks.last() == order.tracks.first())
+            val back = order.step(order.tracks.first().id, -1, "shuffle", false, random)!!
+            assertEquals(previous.tracks, back.order.tracks)
+            assertEquals(order.tracks, back.order.step(previous.tracks.last().id, 1, "shuffle", false, random)!!.order.tracks)
+        }
+        assertEquals(songs, order.inMode("sequential", "s4").tracks)
     }
 
     @Test fun dropTargetUsesMeasuredCentersAndIgnoresBoundaryJitter() {

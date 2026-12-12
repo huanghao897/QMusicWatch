@@ -1,3 +1,14 @@
+# 手表搜索、歌词、账号、队列和更新回归
+
+维护现有 Kotlin / Compose 单模块，沿用账号隔离及正式签名规则。验收按用户确认：每轮播放完重新洗牌；更新分下载、校验、安装排查。
+
+1. network：搜索使用现有游客协议，兼容可识别数据缺失分页字段，读失败有界重试；禁止重复写请求、凭据切换或用空结果掩盖错误。
+2. ui：当前歌词独立于浏览焦点，远距离可点回并平滑归位；大小表盘均能读清完整会员日期和时间。
+3. playback：前台和息屏共用可恢复的随机列表，保留音频进度及原序，跨轮不连播同一首（多首队列）。
+4. update：仅下载可信地址，网络中断可恢复，使用 APK 扩展名解析，安装仍需用户同意；不降低证书、包名、版本或 SHA-256 校验。
+
+实现放在 app/src/main，沿用纯函数及显式状态，如 `val current = queue.indexOfFirst { it.id == currentId }`。测试在 app/src/test；本地 `.\\gradlew.bat :app:testDebugUnitTest :app:lintRelease :app:assembleRelease --no-daemon --console=plain`。数据库迁移、服务端改动和发布需另行确认；不提交密钥、用户数据或安装包。
+
 # QMusic Watch 使用统计
 
 经确认的 [统计方案](../specs/watch-presence.md)：

@@ -21,6 +21,7 @@ import com.ronan.qmusicwatch.model.StreamData
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Test
 
@@ -52,6 +53,15 @@ class SearchParserTest {
         assertThrows(QqResponseException::class.java) { parse("""{"body":{"item_songlist":{}},"meta":{"nextpage":-1}}""") }
         assertThrows(QqBusinessException::class.java) { parse("""{"code":2001,"body":{"item_songlist":[]}}""") }
         assertThrows(QqResponseException::class.java) { parse("""{"body":{"item_songlist":[]},"meta":{"nextpage":2}}""") }
+    }
+
+    @Test fun missingOrStaleMetadataDoesNotDiscardUsableHits() {
+        val results = List(20) { "{}" }.joinToString(",")
+        fun page(raw: String) = parseQqSearchPage(json(raw), QqSearchKind.Track, 1)
+        assertEquals("2", page("""{"body":{"item_song":[$results]}}""").nextCursor)
+        assertEquals("2", page("""{"body":{"item_song":null,"song":{"list":[{}],"totalnum":2}},"meta":{"nextpage":1}}""").nextCursor)
+        assertEquals(1, page("""{"body":{"item_song":[{}]},"meta":{"nextpage":null}}""").items.size)
+        assertNull(page("""{"body":{"item_song":[{}]}}""").nextCursor)
     }
 
     @Test fun legacyTotalCanContinueAShortPageAndModernMetadataCanEndAFullPage() {

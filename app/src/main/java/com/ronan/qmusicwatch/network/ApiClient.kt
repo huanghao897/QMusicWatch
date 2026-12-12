@@ -825,24 +825,36 @@ class ApiClient(
         val page = cursor?.let {
             it.toIntOrNull()?.takeIf { number -> number > 1 } ?: throw QqResponseException("无效的搜索分页")
         } ?: 1
-        // Catalog search is public. Keep its profile stable across login and
-        // pagination, and never attach the user's playback credential.
-        val data = post(
-            obj("ct" to 11, "cv" to "1003006", "v" to "1003006", "tmeAppID" to "qqmusiclight",
-                "nettype" to "NETWORK_WIFI", "udid" to "0", "uid" to "0"),
-            "music.search.SearchCgiService", "DoSearchForQQMusicLite",
-            obj("search_id" to (100_000_000_000_000_000L + random.nextLong().ushr(1) % 900_000_000_000_000_000L).toString(),
-                "remoteplace" to "search.android.keyboard", "query" to query, "search_type" to kind.guestType,
-                "num_per_page" to QQ_SEARCH_PAGE_SIZE, "page_num" to page,
-                "highlight" to 0, "nqc_flag" to 0, "page_id" to 1, "grp" to 1),
-            requestCookie = null,
-        )
-        val result = parseQqSearchPage(data, kind, page)
-        val items = result.items.mapNotNull { (it as? JsonObject)?.let(parse) }
-        if (result.items.isNotEmpty() && items.isEmpty()) {
-            throw QqResponseException("QQ 音乐搜索条目无法识别，请重试")
+        // Retry the entire guest read, including decoding. Never retry a business rejection
+        // or attach the user's session. Every attempt gets a fresh search ID.
+        suspend fun fetch(): Pair<List<T>, String?> {
+            currentCoroutineContext().ensureActive()
+            val data = post(
+                obj("ct" to 11, "cv" to "1003006", "v" to "1003006", "tmeAppID" to "qqmusiclight",
+                    "nettype" to "NETWORK_WIFI", "udid" to "0", "uid" to "0"),
+                "music.search.SearchCgiService", "DoSearchForQQMusicLite",
+                obj("search_id" to (100_000_000_000_000_000L + random.nextLong().ushr(1) % 900_000_000_000_000_000L).toString(),
+                    "remoteplace" to "search.android.keyboard", "query" to query, "search_type" to kind.guestType,
+                    "num_per_page" to QQ_SEARCH_PAGE_SIZE, "page_num" to page,
+                    "highlight" to 0, "nqc_flag" to 0, "page_id" to 1, "grp" to 1),
+                requestCookie = null, callTimeoutMs = 16_000L, retryRead = false,
+            )
+            val result = parseQqSearchPage(data, kind, page)
+            val items = result.items.mapNotNull { (it as? JsonObject)?.let(parse) }
+            if (result.items.isNotEmpty() && items.isEmpty()) {
+                throw QqResponseException("QQ 音乐搜索条目无法识别，请重试")
+            }
+            return items to result.nextCursor
         }
-        return items to result.nextCursor
+        return try {
+            fetch()
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (!isRecoverableQqReadFailure(error)) throw error
+            AppLog.write("SEARCH", "category=$kind page=$page retry=${error.javaClass.simpleName}")
+            delay(qqReadRetryDelayMs(error))
+            fetch()
+        }
     }
 
     suspend fun lyrics(id: String): LyricsData = withContext(Dispatchers.IO) {
@@ -1312,6 +1324,7 @@ class ApiClient(
         callTimeoutMs: Long? = null,
         requestKey: String = "req_0",
         formEncodedJson: Boolean = false,
+        retryRead: Boolean = true,
     ): JsonObject {
         requireCurrentCredentialAccount(requestCookie)
         val liteGuest = comm.string("tmeAppID") == "qqmusiclight" && requestCookie == null
@@ -1334,7 +1347,7 @@ class ApiClient(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
-            if (readOnly && isRecoverableQqReadFailure(error)) {
+            if (readOnly && retryRead && isRecoverableQqReadFailure(error)) {
                 val delayMs = qqReadRetryDelayMs(error)
                 AppLog.write("API", "$module/$method transient=${error.javaClass.simpleName} retry=1 delay_ms=$delayMs")
                 delay(delayMs)
@@ -1420,7 +1433,12 @@ class ApiClient(
             .header("Referer", "https://y.qq.com/")
             .header("User-Agent", userAgent)
         requestCookie?.takeIf(String::isNotBlank)?.let { builder.header("Cookie", it) }
-        val call = http.newCall(builder.build())
+        // A slow search page can take longer than the default socket read timeout.
+        // Both limits must allow it; keep other API calls on their existing budgets.
+        val client = if (callTimeoutMs != null && callTimeoutMs > http.readTimeoutMillis) {
+            http.newBuilder().readTimeout(callTimeoutMs, TimeUnit.MILLISECONDS).build()
+        } else http
+        val call = client.newCall(builder.build())
         callTimeoutMs?.takeIf { it > 0 }?.let { call.timeout().timeout(it, TimeUnit.MILLISECONDS) }
         call.execute().use { response ->
             val body = response.body?.byteStream()?.use(::readBoundedBody).orEmpty()

@@ -1,12 +1,19 @@
 package com.ronan.qmusicwatch
 
 import android.app.Application
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.net.Uri
+import androidx.core.content.FileProvider
 import com.ronan.qmusicwatch.network.ControlApk
 import com.ronan.qmusicwatch.network.ControlUpdate
 import com.ronan.qmusicwatch.network.UpdateUiState
 import com.ronan.qmusicwatch.update.ApkArchiveMetadata
 import com.ronan.qmusicwatch.update.DownloadResponsePlan
 import com.ronan.qmusicwatch.update.PartialUpdateMetadata
+import com.ronan.qmusicwatch.update.UpdateInstaller
 import com.ronan.qmusicwatch.update.UpdateManager
 import com.ronan.qmusicwatch.update.expectedPartialMetadata
 import com.ronan.qmusicwatch.update.fileSha256
@@ -27,6 +34,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -176,6 +185,68 @@ class UpdateManagerConcurrencyRobolectricTest {
     private fun response(request: okhttp3.Request, code: Int, body: String, range: String? = null): Response =
         Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(code).message("test")
             .body(body.toResponseBody()).apply { range?.let { header("Content-Range", it) } }.build()
+
+    // FileProvider expects Android's '/' separators, even on a Windows test host.
+    // Substitute the provider's file/URI mapping in both directions. Exercise the
+    // real ClipData, launch actions and read-only grants without a device installer.
+    @Implements(value = FileProvider::class, isInAndroidSdk = false)
+    class WatchFileProvider {
+        @Implementation
+        fun getType(uri: Uri): String {
+            check(uri.pathSegments == listOf("updates", "test.apk"))
+            return "application/vnd.android.package-archive"
+        }
+
+        companion object {
+            @JvmStatic @Implementation
+            fun getUriForFile(context: Context, authority: String, file: File): Uri {
+                check(file.parentFile == File(context.cacheDir, "updates"))
+                check(authority == "${context.packageName}.files")
+                return Uri.Builder().scheme("content").authority(authority)
+                    .appendPath("updates").appendPath(file.name).build()
+            }
+        }
+    }
+
+    @Config(shadows = [WatchFileProvider::class], instrumentedPackages = ["androidx.core.content"])
+    @Suppress("DEPRECATION")
+    @Test fun missingViewHandlerFallsBackToReadOnlyContentUriInstall() {
+        val calls = mutableListOf<Intent>()
+        val watch = object : ContextWrapper(context) {
+            override fun startActivity(intent: Intent) {
+                calls += intent
+                if (intent.action == Intent.ACTION_VIEW) throw ActivityNotFoundException()
+            }
+        }
+        val apk = File(directory.apply { mkdirs() }, "test.apk").apply { writeText("test") }
+        UpdateInstaller.launch(watch, apk)
+        assertEquals(listOf(Intent.ACTION_VIEW, Intent.ACTION_INSTALL_PACKAGE), calls.map { it.action })
+        assertEquals("application/vnd.android.package-archive", calls.first().type)
+        assertEquals("content", calls.first().data?.scheme)
+        calls.forEach { intent ->
+            assertEquals(calls.first().data, intent.data)
+            assertEquals(intent.data, intent.clipData?.getItemAt(0)?.uri)
+            assertTrue(intent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
+            assertEquals(0, intent.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        }
+    }
+
+    @Test fun interruptedRangeRetriesOnceAndNeverOffersAnUnverifiedApk() = runBlocking {
+        val offsets = mutableListOf<String?>()
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            offsets += chain.request().header("Range")
+            when (offsets.size) {
+                1 -> response(chain.request(), 206, "abcd", "bytes 0-3/100")
+                2 -> throw java.net.SocketTimeoutException("offline")
+                else -> response(chain.request(), 206, "b".repeat(96), "bytes 4-99/100")
+            }
+        }.build()
+        val manager = UpdateManager(context, com.ronan.qmusicwatch.network.ControlPlaneClient(http = http))
+        val failure = runCatching { manager.downloadAndVerify(release, { _, _ -> }, {}) }.exceptionOrNull()
+        assertTrue(failure?.message.orEmpty().contains("SHA-256"))
+        assertEquals(listOf(null, "bytes=4-", "bytes=4-"), offsets)
+        assertFalse(updateArtifacts(directory, release).ready.exists())
+    }
 
     @Test fun cancelledHeaderRequestCannotTruncateAnExistingPartial() = runBlocking {
         val headersPending = CountDownLatch(1)
