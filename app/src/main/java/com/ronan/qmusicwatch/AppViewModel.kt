@@ -123,6 +123,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val graph = application as QMusicApplication
     private val _state = MutableStateFlow(AppUiState())
     val state = _state.asStateFlow()
+    internal val presence get() = graph.presence
+    internal val presenceSession = state.map { it.sessionLoaded to accountId }.distinctUntilChanged()
     val chromeState = state.map {
         AppChromeUiState(
             message = it.message,
@@ -618,6 +620,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             restoredPosition = 0; restoredTrackId = null; lastStreamUrl = ""; lastStreamExpiresAt = 0
             graph.vault.save(session)
             currentSession = session
+            graph.presence.accountChanged()
             sessionGeneration++
             sessionRestoreJob?.cancel(); sessionRestoreJob = null
             if (!sessionReady.isCompleted) sessionReady.complete(Unit)
@@ -658,6 +661,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         detailJob?.cancel(); detailJob = null; detailRequest = null; queueImportJob?.cancel(); queueImportJob = null
         cancelAccountReads()
         graph.playback.stopAndClear(); graph.vault.clear(); currentSession = null
+        graph.presence.accountChanged()
         pendingQueue = null
         _queue.value = emptyList(); _queueIndex.value = -1; _queueReversed.value = false
         restoredPosition = 0; restoredTrackId = null; lastStreamUrl = ""; lastStreamExpiresAt = 0
@@ -806,6 +810,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val profile = normalizeUserProfile(rawProfile)
             _state.update { it.copy(profile = profile, profileLoaded = true, profileError = null) }
             graph.settings.setProfileCache(json.encodeToString(CachedUserProfile(accountId.orEmpty(), profile, System.currentTimeMillis())))
+            graph.presence.accountChanged()
         }
             .onFailure { error ->
                 if (generation != sessionGeneration) return@onFailure

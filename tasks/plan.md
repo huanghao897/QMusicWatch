@@ -1,3 +1,12 @@
+# QMusic Watch 使用统计
+
+经确认的 [统计方案](../specs/watch-presence.md)：
+
+1. 先定义独立的安装密钥、同意范围、注销清除和心跳契约，匿名与分享资料分开。客户端测试覆盖账号变化和活动周期。
+2. 连接手表生命周期、播放状态和设置入口。正式包保持 0.9.18 (48)，验签并单独交付，不发布更新。
+3. 在私有后台增加独立的 SQLite 记录、接口和管理员视图，合成数据验证权限、去重、统计时区及清除。
+4. 检查线上基线并备份，再部署局部改动；验证授权、拒绝未登录、更新及共享服务。保留回滚路径。
+
 # QMusic Watch direct transport plan
 
 1. Preserve `ControlPlaneClient` and its cached feature switches on `heyboxlite.xyz`.

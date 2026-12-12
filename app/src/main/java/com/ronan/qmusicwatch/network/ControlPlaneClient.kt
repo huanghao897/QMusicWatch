@@ -135,6 +135,16 @@ class ControlPlaneClient(
         )
     }
 
+    internal suspend fun sendPresence(message: PresenceMessage) {
+        val payload = json.encodeToString(PresenceMessage.serializer(), message).encodeToByteArray()
+        val response = request<com.ronan.qmusicwatch.model.Ack>(
+            Request.Builder().url(endpoint("api/qmusic-watch/presence"))
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType())).build(),
+            timeoutMs = 8_000,
+        )
+        check(response.accepted)
+    }
+
     fun download(request: Request): Response = http.newCall(request).execute()
 
     fun downloadRequest(url: String, rangeStart: Long = 0): Request {

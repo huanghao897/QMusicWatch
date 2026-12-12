@@ -1,5 +1,12 @@
 # QMusic Watch checklist
 
+## 使用统计
+
+- [x] 同意状态与上传：未同意零请求，撤回可重试；验证 PresenceTest、SettingsStoreTest。
+- [x] 界面与生命周期：前台或播放才上报，验证应用和播放测试、签名及版本。
+- [x] 独立后台：合成样本验证时区、去重、过期和权限；验证管理前端构建。
+- [x] 生产验收：备份后部署，检查隔离、健康与旧版更新，删除验证样本。
+
 ## Direct QQ Music migration
 
 - [x] Existing server QQ and WeChat QR creation/polling retained

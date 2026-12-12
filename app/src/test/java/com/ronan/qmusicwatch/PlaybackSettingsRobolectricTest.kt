@@ -17,6 +17,9 @@ import androidx.work.testing.WorkManagerTestInitHelper
 import com.ronan.qmusicwatch.data.DownloadEntity
 import com.ronan.qmusicwatch.data.RecentEntity
 import com.ronan.qmusicwatch.model.SessionTokens
+import com.ronan.qmusicwatch.model.CachedUserProfile
+import com.ronan.qmusicwatch.model.UserProfile
+import com.ronan.qmusicwatch.data.PresenceMode
 import com.ronan.qmusicwatch.model.Track
 import com.ronan.qmusicwatch.model.PlaybackSnapshot
 import com.ronan.qmusicwatch.model.CollectionDetail
@@ -38,6 +41,14 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import com.ronan.qmusicwatch.data.PresenceStore
+import com.ronan.qmusicwatch.network.PresenceMonitor
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -78,6 +89,7 @@ class SettingsTestServiceBinding : ShadowContextImpl() {
 class PlaybackSettingsRobolectricTest {
     private val app get() = RuntimeEnvironment.getApplication() as QMusicApplication
     private val stores = mutableListOf<ViewModelStore>()
+    private val usageScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val streamRequests = CopyOnWriteArrayList<String>()
     @Volatile private var requestHook: ((String) -> Unit)? = null
     @Volatile private var responseData: ((String) -> String?)? = null
@@ -127,6 +139,7 @@ class PlaybackSettingsRobolectricTest {
 
     @After fun tearDown() {
         stores.forEach(ViewModelStore::clear)
+        runBlocking { usageScope.coroutineContext.job.cancelAndJoin() }
         app.playback.release()
         WorkManager.getInstance(app).cancelAllWork().result.get()
         WorkManagerTestInitHelper.closeWorkDatabase()
@@ -321,6 +334,73 @@ class PlaybackSettingsRobolectricTest {
         awaitCondition { app.db.downloads().find(track.id, "test-owner")!!.status == "queued" }
         assertEquals(id, work().id)
         assertEquals(NetworkType.CONNECTED, work().constraints.requiredNetworkType)
+    }
+
+    @Test fun presenceRequiresConsentWorksDuringPlaybackAndRetriesWithdrawal() = runBlocking {
+        val requests = CopyOnWriteArrayList<String>()
+        val offline = java.util.concurrent.atomic.AtomicBoolean(false)
+        app.controlPlane = ControlPlaneClient(http = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            check(req.url.encodedPath == "/api/qmusic-watch/presence" && req.header("Cookie") == null)
+            val body = Buffer().apply(requireNotNull(req.body)::writeTo).readUtf8()
+            requests.add(body)
+            if (offline.get()) throw java.io.IOException("fake outage")
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body("""{"ok":true,"data":{"accepted":true}}""".toResponseBody("application/json".toMediaType())).build()
+        }.build())
+        // Separate the synthetic opt-in from the SDK sandbox's process-wide preferences:
+        // neither a previous signed-out fixture nor a later Activity can observe it.
+        val prefs = PresenceStore(PreferenceDataStoreFactory.create(scope = usageScope) {
+            java.io.File(app.cacheDir, "fixture-usage.preferences_pb")
+        })
+        val monitor = PresenceMonitor(app, prefs, usageScope)
+        assertEquals(PresenceMode.UNSET, PresenceStore(app).state.first().mode)
+        monitor.foreground(true)
+        assertEquals(com.ronan.qmusicwatch.data.PresenceMode.UNSET, prefs.state.first().mode)
+        assertTrue(requests.isEmpty())
+        monitor.foreground(false)
+        monitor.choose(com.ronan.qmusicwatch.data.PresenceMode.ANONYMOUS, null)
+        awaitCondition { prefs.state.first().mode.label == "匿名统计" }
+        assertTrue(requests.isEmpty())
+        monitor.playing(true)
+        awaitCondition { requests.isNotEmpty() }
+        assertTrue(requests.first().contains("\"beat\""))
+        assertFalse(requests.first().contains("test-owner"))
+        assertFalse(requests.first().contains("profile"))
+        monitor.playing(false)
+        offline.set(true)
+        monitor.choose(com.ronan.qmusicwatch.data.PresenceMode.OFF, null)
+        awaitCondition { requests.last().contains("\"forget\"") }
+        assertTrue(prefs.state.first().pendingClear)
+        offline.set(false)
+        monitor.foreground(true)
+        awaitCondition { !prefs.state.first().pendingClear }
+        assertEquals(1, requests.count { it.contains("\"beat\"") })
+        assertTrue(requests.count { it.contains("\"forget\"") } >= 2)
+
+        app.settings.setProfileCache(Json.encodeToString(CachedUserProfile(
+            "test-owner", UserProfile(displayName = "Test listener"), System.currentTimeMillis()
+        )))
+        monitor.choose(PresenceMode.PROFILE, "test-owner")
+        awaitCondition { prefs.state.first().mode == PresenceMode.PROFILE || monitor.saveError.value }
+        assertFalse(monitor.saveError.value)
+        assertEquals("test-owner", app.vault.restore()?.accountId)
+        assertEquals("Test listener", Json.decodeFromString<CachedUserProfile>(app.settings.profileCache.first()).profile.displayName)
+        awaitCondition { requests.any { it.contains("\"share\":true") } }
+        assertTrue(requests.last().contains("Test listener"))
+        monitor.accountChanged()
+        awaitCondition { requests.count { it.contains("\"share\":true") } >= 2 || prefs.state.first().mode != PresenceMode.PROFILE }
+        assertEquals(PresenceMode.PROFILE, prefs.state.first().mode)
+        assertFalse(requests.last().contains("profile"))
+        setFixtureField(app.vault, "cached", SessionTokens(accountId = "other-owner", upstreamCookie = "test-only"))
+        monitor.accountChanged()
+        awaitCondition { requests.any { it.contains("\"clear\"") } && !prefs.state.first().pendingClear }
+        awaitCondition { requests.last().contains("\"beat\"") && requests.last().contains("\"share\":false") }
+        assertEquals(PresenceMode.ANONYMOUS, prefs.state.first().mode)
+        assertEquals(1, requests.count { it.contains("Test listener") })
+        assertTrue(requests.none { it.contains("-owner") || it.contains("test-only") })
+        assertEquals(PresenceMode.UNSET, PresenceStore(app).state.first().mode)
+        monitor.foreground(false)
     }
 
     @Test fun dragChangesOnlyTheQueueAndRejectsASecondDropFromTheOldOrder() = runBlocking {

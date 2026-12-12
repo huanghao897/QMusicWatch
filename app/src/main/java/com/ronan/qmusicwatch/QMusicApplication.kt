@@ -67,6 +67,7 @@ class QMusicApplication : Application(), ImageLoaderFactory {
     lateinit var vault: SessionVault
     lateinit var api: ApiClient
     lateinit var controlPlane: ControlPlaneClient
+    internal val presence by lazy { com.ronan.qmusicwatch.network.PresenceMonitor(this) }
     lateinit var updates: UpdateManager
     lateinit var downloads: DownloadController
     lateinit var playback: PlaybackConnection

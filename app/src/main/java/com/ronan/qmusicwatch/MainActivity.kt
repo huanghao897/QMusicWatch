@@ -89,6 +89,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.ronan.qmusicwatch.data.PresenceMode
 import com.ronan.qmusicwatch.data.DownloadEntity
 import com.ronan.qmusicwatch.data.AppLog
 import com.ronan.qmusicwatch.lyrics.LyricLine
@@ -290,6 +291,16 @@ class MainActivity : ComponentActivity() {
         if (hasFocus) hideStatusBar()
     }
 
+    override fun onStart() {
+        super.onStart()
+        (application as QMusicApplication).presence.foreground(true)
+    }
+
+    override fun onStop() {
+        (application as QMusicApplication).presence.foreground(false)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         // Make hardware crown/volume keys target the same media stream as the
@@ -312,6 +323,8 @@ class MainActivity : ComponentActivity() {
     val nav = rememberNavController()
     val backStack by nav.currentBackStackEntryAsState()
     val chrome by vm.chromeState.collectAsStateWithLifecycle()
+    val usageMode by vm.presence.mode.collectAsStateWithLifecycle(initialValue = null)
+    val usageSession by vm.presenceSession.collectAsStateWithLifecycle(initialValue = false to null)
     val downloads by vm.downloads.collectAsStateWithLifecycle()
     val watchSettings by vm.settings.collectAsStateWithLifecycle()
     val quality = watchSettings.quality
@@ -582,6 +595,11 @@ class MainActivity : ComponentActivity() {
         else -> null
     }?.takeIf { it.releaseId != dismissedUpdateId }
     if (showNotice) WatchDialog(onDismissRequest = {}, title = { Text("第三方非官方客户端") }, text = { Text("QMusic Watch 与腾讯或 QQ 音乐无隶属或认可关系。请尊重版权和账号权益，本项目不会绕过会员、地区、付费或 DRM 限制。") }, confirmButton = { TextButton({ noticePrefs.edit().putBoolean("accepted", true).apply(); showNotice = false }) { Text("我知道了") } })
+    else if (usageMode == PresenceMode.UNSET && usageSession.first && currentRoute == "home") {
+        PresenceChoice(vm, PresenceMode.UNSET, usageSession.second, onDismiss = {
+            vm.presence.choose(PresenceMode.OFF, null)
+        })
+    }
     else if (startupAnnouncement != null) startupAnnouncement.let { announcement ->
         val dismiss: () -> Unit = {
             dismissedAnnouncements = dismissedAnnouncements + announcement.id
@@ -1766,10 +1784,43 @@ private fun decodeServerQrImage(value: String) = runCatching {
     if (customTimer) WatchDialog(onDismissRequest = { customTimer = false }, title = { Text("自定义播放时间") }, text = { WatchSearchField(customMinutes, { customMinutes = it.filter(Char::isDigit).take(4) }, "分钟（1-1440）", keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)) }, confirmButton = { TextButton({ customMinutes.toIntOrNull()?.coerceIn(1, 1440)?.let { vm.startSleepTimer(it, finishCurrent) }; customTimer = false }) { Text("开始") } }, dismissButton = { TextButton({ customTimer = false }) { Text("取消") } })
 }
 
+@Composable
+private fun PresenceChoice(vm: AppViewModel, current: PresenceMode, accountId: String?, onDismiss: () -> Unit) {
+    val error by vm.presence.saveError.collectAsStateWithLifecycle()
+    val saved by vm.presence.mode.collectAsStateWithLifecycle(initialValue = current)
+    var selected by remember { mutableStateOf<PresenceMode?>(null) }
+    LaunchedEffect(saved, selected) {
+        if (selected != null && saved == selected && current != PresenceMode.UNSET) onDismiss()
+    }
+    WatchSelectionDialog("使用统计", onDismissRequest = onDismiss) {
+        item {
+            Text("自愿参与。使用或播放时向开发者发送随机安装标识和版本，按最后活跃时间统计，保留 30 天。不上传听歌记录。",
+                color = WatchTextSecondary, fontSize = 12.sp)
+        }
+        if (error) item { Text("保存失败，请重试", color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
+        for (mode in listOf(PresenceMode.OFF, PresenceMode.ANONYMOUS, PresenceMode.PROFILE)) {
+            item {
+                WatchSelectionRow(mode.label, current == mode, mode != PresenceMode.PROFILE || accountId != null) {
+                    selected = mode
+                    vm.presence.choose(mode, accountId)
+                }
+            }
+        }
+        item {
+            Text(if (accountId == null) "登录后可在设置中另选分享昵称和头像。"
+                else "选择分享后，管理员可查看当前账号的昵称和头像。退出或关闭后联网清除。可随时在「内容与网络」修改。",
+                color = WatchTextSecondary, fontSize = 12.sp)
+        }
+    }
+}
+
 @Composable private fun NetworkSettingsScreen(vm: AppViewModel, dailyCount: Int, state: AppUiState, onAnnouncements: () -> Unit, onRelogin: () -> Unit, onBack: () -> Unit) {
     val context = LocalContext.current
     var confirmUpload by remember { mutableStateOf(false) }
     var showDailyDialog by rememberSaveable { mutableStateOf(false) }
+    val usageMode by vm.presence.mode.collectAsStateWithLifecycle(initialValue = null)
+    var showUsage by rememberSaveable { mutableStateOf(false) }
+    if (showUsage) PresenceChoice(vm, usageMode ?: PresenceMode.UNSET, vm.accountId) { showUsage = false }
     val saveLog = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri -> uri?.let { runCatching { AppLog.copyTo(context, it) } } }
     WatchLazyColumn(Modifier.fillMaxSize().padding(horizontal = LocalWatchDimensions.current.screenPadding), contentPadding = PaddingValues(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
         item { SettingsHeader("内容与网络", onBack) }
@@ -1781,6 +1832,8 @@ private fun decodeServerQrImage(value: String) = runCatching {
             item { SettingsActionRow("刷新账号资料", null, Icons.Default.VerifiedUser, onClick = vm::refreshMembership) }
             item { SettingsActionRow("重新登录", loginProviderName(vm.loginProvider), Icons.AutoMirrored.Filled.Login, onClick = onRelogin) }
         }
+        item { SettingsSectionLabel("隐私") }
+        item { SettingsValueRow("使用统计", usageMode?.label ?: "读取中", Icons.Default.BarChart) { showUsage = true } }
         item { SettingsSectionLabel("服务与公告") }
         item {
             val serviceTitle = when { state.controlRefreshing -> "正在同步服务配置"; state.controlError != null -> "正在使用本地配置"; state.controlFetchedAt > 0 -> "服务配置已同步"; else -> "服务尚未同步" }

@@ -333,6 +333,7 @@ class PlaybackService : MediaSessionService() {
                 }
 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    (application as? QMusicApplication)?.presence?.playing(isPlaying)
                     if (isPlaying) clearEndedTransitionGuard()
                     else persistCurrentPlayback()
                 }
@@ -831,6 +832,7 @@ class PlaybackService : MediaSessionService() {
         super.onTaskRemoved(rootIntent)
     }
     override fun onDestroy() {
+        (application as? QMusicApplication)?.presence?.playing(false)
         AppLog.write("PLAYER_SERVICE", "destroyed playing=${player.isPlaying}")
         runCatching { connectivity.unregisterNetworkCallback(networkCallback) }
         snapshotJob?.cancel()
