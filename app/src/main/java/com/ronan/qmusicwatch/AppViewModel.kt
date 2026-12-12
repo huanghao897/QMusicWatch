@@ -40,7 +40,6 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.IOException
-import kotlin.math.roundToInt
 
 private const val PLAYBACK_RECOVERY_NOTICE_TIMEOUT_MS = 65_000L
 
@@ -86,27 +85,7 @@ internal fun insertNext(queue: List<Track>, currentId: String?, track: Track): L
     return items
 }
 
-internal fun queueDropIndex(visibleQueueIndices: List<Int>, visiblePosition: Int, dragPx: Float, itemHeightPx: Int): Int? {
-    if (visiblePosition !in visibleQueueIndices.indices || itemHeightPx <= 0) return null
-    val target = (visiblePosition + (dragPx / itemHeightPx).roundToInt()).coerceIn(visibleQueueIndices.indices)
-    return visibleQueueIndices[target]
-}
-
-internal fun queueEdgeScrollDirection(fingerY: Float, viewportHeight: Int, edgePx: Float): Int = when {
-    viewportHeight <= 0 || edgePx <= 0 -> 0
-    fingerY < edgePx -> -1
-    fingerY > viewportHeight - edgePx -> 1
-    else -> 0
-}
-
-internal fun queueReorderStep(dragPx: Float, itemHeightPx: Int): Int = when {
-    itemHeightPx <= 0 -> 0
-    dragPx >= itemHeightPx / 2f -> 1
-    dragPx <= -itemHeightPx / 2f -> -1
-    else -> 0
-}
-
-internal fun moveQueuePreview(queue: List<Track>, from: Int, to: Int): List<Track> {
+internal fun <T> movedQueue(queue: List<T>, from: Int, to: Int): List<T> {
     if (from !in queue.indices || to !in queue.indices || from == to) return queue
     return queue.toMutableList().apply { add(to, removeAt(from)) }
 }
@@ -1560,11 +1539,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _queueIndex.value = _state.value.currentTrack?.let { playing -> _queue.value.indexOfFirst { it.id == playing.id } } ?: -1
         persistSnapshot()
     }
-    fun replaceQueueOrder(items: List<Track>) {
-        if (items.map(Track::id).sorted() != _queue.value.map(Track::id).sorted()) return
-        if (items.map(Track::id) == _queue.value.map(Track::id)) return
+    fun moveQueueItem(source: List<Track>, from: Int, to: Int) {
+        // A gesture belongs to one particular order. Never overwrite a queue
+        // modified by another action while the finger was down.
+        if (_queue.value != source) return
+        val items = movedQueue(source, from, to)
+        if (items === source) return
         _queue.value = items
-        _queueIndex.value = _state.value.currentTrack?.let { playing -> items.indexOfFirst { it.id == playing.id } } ?: -1
+        _queueIndex.value = _state.value.currentTrack?.let { playing ->
+            items.indexOfFirst { it.id == playing.id }
+        } ?: -1
         persistSnapshot()
     }
     fun playQueueItem(index: Int) { _queue.value.getOrNull(index)?.let { requestPlay(it, true) } }

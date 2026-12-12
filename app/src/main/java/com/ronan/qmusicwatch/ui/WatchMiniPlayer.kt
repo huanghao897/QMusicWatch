@@ -10,7 +10,8 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -20,7 +21,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -29,14 +29,12 @@ import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import kotlin.math.asin
 
 /** Use the physical display arc, not a smaller card inset from the screen edge. */
@@ -85,12 +83,9 @@ internal fun WatchMiniPlayerContent(
                     else Modifier.align(Alignment.Center).fillMaxWidth().height(rowHeight).padding(horizontal = dimensions.screenPadding),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                AsyncImage(
-                    model = artwork,
-                    contentDescription = "当前歌曲封面",
-                    modifier = Modifier.size(if (round) rowHeight * .6f else dimensions.artworkSize)
-                        .clip(CircleShape).background(WatchSurface),
-                    contentScale = ContentScale.Crop,
+                CollectionCover(
+                    artwork, Modifier.size(if (round) rowHeight * .6f else dimensions.artworkSize)
+                        .semantics { contentDescription = "当前歌曲封面" },
                 )
                 Spacer(Modifier.width(if (round) 4.dp else 7.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.Center) {

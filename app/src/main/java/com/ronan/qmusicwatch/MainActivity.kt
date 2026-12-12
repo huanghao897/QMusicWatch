@@ -40,7 +40,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.togetherWith
@@ -65,7 +64,6 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.ContentScale
@@ -110,8 +108,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import java.io.File
-import sh.calvin.reorderable.ReorderableItem
-import sh.calvin.reorderable.rememberReorderableLazyListState
 
 private val Green = WatchAccent
 private val Surface = WatchSurface
@@ -339,7 +335,11 @@ class MainActivity : ComponentActivity() {
     val dailyCount = watchSettings.dailyCount
     val searchHistory = watchSettings.searchHistory
     val seenAnnouncements = watchSettings.seenAnnouncements
+    val currentRoute = backStack?.destination?.route
+    val showMiniPlayer = chrome.currentTrack != null && currentRoute != "player" &&
+        currentRoute != "queue" && currentRoute != "login" && currentRoute?.startsWith("settings") != true
     CompositionLocalProvider(
+        LocalMiniPlayerVisible provides showMiniPlayer,
         LocalCurrentTrackId provides chrome.currentTrack?.id,
         LocalWatchRotaryDispatcher provides (LocalActivity.current as? MainActivity)?.rotaryInput,
         LocalWatchRotaryReversed provides rotaryReversed,
@@ -350,7 +350,6 @@ class MainActivity : ComponentActivity() {
     val density = LocalDensity.current
     val swipeThresholdPx = with(density) { 54.dp.toPx() }
     val swipeLeftEdgePx = with(density) { 48.dp.toPx() }
-    val currentRoute = backStack?.destination?.route
     val swipeBackEnabled = currentRoute != null && currentRoute != "home" && currentRoute != "player" && nav.previousBackStackEntry != null
     var dismissedAnnouncements by remember { mutableStateOf(emptySet<String>()) }
     var dismissedUpdateId by remember { mutableLongStateOf(0L) }
@@ -451,7 +450,7 @@ class MainActivity : ComponentActivity() {
             }
         },
         bottomBar = {
-            if (backStack?.destination?.route != "player") {
+            if (showMiniPlayer) {
                 MiniPlayer(chrome.currentTrack, chrome.lyrics, vm) { nav.navigate("player") }
             }
         },
@@ -460,8 +459,9 @@ class MainActivity : ComponentActivity() {
             navController = nav,
             startDestination = "home",
             modifier = Modifier
+                .watchBackdrop(!pureBlack && currentRoute != "player" && currentRoute != "login")
                 .padding(padding)
-                .padding(top = if (backStack?.destination?.route == "player") 0.dp else appDimensions.topSafeInset)
+                .padding(top = if (currentRoute == "player" || currentRoute == "queue") 0.dp else appDimensions.topSafeInset)
                 .watchSwipeBack(
                     enabled = swipeBackEnabled,
                     thresholdPx = swipeThresholdPx,
@@ -722,7 +722,10 @@ class MainActivity : ComponentActivity() {
                 verticalArrangement = Arrangement.spacedBy(dimensions.itemSpacing),
             ) {
                 item {
+                    val screen = LocalWatchScreenBounds.current
+                    val inset = if (dimensions.isRound) (screen.width * .2f - dimensions.screenPadding).coerceAtLeast(0.dp) else 0.dp
                     WatchAccountSummary(
+                        modifier = Modifier.padding(horizontal = inset),
                         name = when {
                             !state.sessionLoaded -> "正在读取账号…"
                             vm.signedIn -> state.profile?.displayName?.ifBlank { null } ?: "${loginProviderName(vm.loginProvider)}音乐用户"
@@ -739,10 +742,12 @@ class MainActivity : ComponentActivity() {
                 if (state.sessionLoaded && !vm.signedIn) item { WatchPrimaryButton("扫码登录", Modifier.fillMaxWidth()) { nav.navigate("login") } }
                 if (vm.signedIn) {
                     item {
-                        Row(Modifier.fillMaxWidth().height(48.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(Modifier.fillMaxWidth().height(52.dp).watchHairline(0.dp), verticalAlignment = Alignment.CenterVertically) {
                             LibraryStat("喜欢", state.library?.liked?.size?.takeIf { LibrarySection.Liked in knownSections }, Icons.Default.Favorite, WatchLike) { nav.navigate(libraryRoute(LibrarySection.Liked)) }
+                            Box(Modifier.width(1.dp).height(22.dp).background(WatchDivider))
                             LibraryStat("创建", state.library?.playlists?.count { it.owned != false }?.takeIf { LibrarySection.Created in knownSections }, Icons.AutoMirrored.Filled.QueueMusic, WatchAccent) { nav.navigate(libraryRoute(LibrarySection.Created)) }
-                            LibraryStat("收藏", state.library?.playlists?.count { it.owned == false }?.takeIf { LibrarySection.Collected in knownSections }, Icons.Default.LibraryMusic, WatchVip) { nav.navigate(libraryRoute(LibrarySection.Collected)) }
+                            Box(Modifier.width(1.dp).height(22.dp).background(WatchDivider))
+                            LibraryStat("收藏", state.library?.playlists?.count { it.owned == false }?.takeIf { LibrarySection.Collected in knownSections }, Icons.Default.LibraryMusic, WatchAccent) { nav.navigate(libraryRoute(LibrarySection.Collected)) }
                         }
                     }
                 }
@@ -765,16 +770,17 @@ class MainActivity : ComponentActivity() {
     Surface(
         onClick = onClick,
         modifier = Modifier.weight(1f).fillMaxHeight(),
-        shape = RoundedCornerShape(50),
-        color = WatchSurfaceRaised,
+        shape = RoundedCornerShape(12.dp),
+        color = Color.Transparent,
     ) {
         Column(Modifier.padding(vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(icon, null, Modifier.size(14.dp), tint = tint)
                 Spacer(Modifier.width(3.dp))
-                Text(count?.toString() ?: "—", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                Text(count?.toString() ?: "—", color = WatchTextPrimary, fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            Text(label, color = WatchTextSecondary, fontSize = 9.sp)
+            Text(label, color = StudioMuted, fontSize = 10.sp)
         }
     }
 }
@@ -945,7 +951,7 @@ private fun decodeServerQrImage(value: String) = runCatching {
     val showEmpty = known && !loading && error == null
     val pageTitle = when (section) {
         LibrarySection.Liked -> "我喜欢"
-        LibrarySection.Created -> "我创建的歌单"
+        LibrarySection.Created -> "我的歌单"
         LibrarySection.Collected -> "收藏歌单"
     }
     WatchLazyColumn(
@@ -981,18 +987,8 @@ private fun decodeServerQrImage(value: String) = runCatching {
                     WatchListRow(
                         title = item.title,
                         subtitle = collectionCountLabel(item.trackCount),
-                        leading = {
-                            if (artwork != null) AsyncImage(
-                                model = artwork,
-                                contentDescription = null,
-                                modifier = Modifier.fillMaxSize().clip(CircleShape).background(WatchSurfaceRaised),
-                                contentScale = ContentScale.Crop,
-                            ) else Box(
-                                Modifier.fillMaxSize().background(WatchSurfaceRaised, CircleShape),
-                                contentAlignment = Alignment.Center,
-                            ) { Icon(Icons.AutoMirrored.Filled.QueueMusic, null, Modifier.size(18.dp), tint = WatchAccent) }
-                        },
-                        trailing = { WatchIconButton(Icons.Default.MoreVert, "歌单操作") { actionPlaylist = item } },
+                        leading = { CollectionCover(artwork, Modifier.fillMaxSize()) },
+                        trailing = { WatchIconButton(Icons.Default.MoreHoriz, "歌单操作", containerColor = Color.Transparent, tint = StudioMuted) { actionPlaylist = item } },
                         onClick = { vm.loadDetail("playlist", item, editable = true); nav.navigate("detail") },
                     )
                 }
@@ -1041,7 +1037,7 @@ private fun decodeServerQrImage(value: String) = runCatching {
                 WatchListRow(
                     title = item.title,
                     subtitle = "$status · ${downloadProgressSummary(item.downloadedBytes, item.totalBytes)}",
-                    trailing = { WatchIconButton(Icons.Default.MoreVert, "缓存操作") { actionDownload = item } },
+                    trailing = { WatchIconButton(Icons.Default.MoreHoriz, "缓存操作", containerColor = Color.Transparent, tint = StudioMuted) { actionDownload = item } },
                 )
             }
         }
@@ -1534,31 +1530,16 @@ private fun decodeServerQrImage(value: String) = runCatching {
 
 @Composable private fun DetailScreen(detail: CollectionDetail?, title: String, editableDirectoryId: String?, loading: Boolean, error: String?, playlists: List<MusicCollection>, vm: AppViewModel, onBack: () -> Unit) = WatchLazyColumn(Modifier.fillMaxSize().padding(horizontal = LocalWatchDimensions.current.screenPadding), contentPadding = PaddingValues(bottom = 8.dp)) {
     item {
-        Row(
-            Modifier.fillMaxWidth()
-                .height(64.dp)
-                .padding(horizontal = if (LocalWatchDimensions.current.isRound) 22.dp else 0.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            WatchIconButton(Icons.AutoMirrored.Filled.ArrowBack, "返回", Modifier.size(34.dp), onClick = onBack)
-            AsyncImage(
-                model = rememberArtworkImageRequest(detail?.artworkUrl.orEmpty(), 128),
-                contentDescription = null,
-                modifier = Modifier.size(50.dp).clip(CircleShape).background(WatchSurface),
-                contentScale = ContentScale.Crop,
-            )
-            Spacer(Modifier.width(7.dp))
-            Column(Modifier.weight(1f)) {
-                Text(detail?.title ?: title.ifBlank { "歌单详情" }, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (detail != null) Text(collectionCountLabel(detail.trackCount.takeIf { it >= 0 } ?: detail.tracks.size), color = WatchTextSecondary, fontSize = 10.sp)
-                Row {
-                    detail?.tracks?.firstOrNull()?.let { first ->
-                        WatchIconButton(Icons.Default.PlayArrow, "播放全部", Modifier.size(30.dp)) { vm.requestPlay(first, sourceQueue = detail.tracks) }
-                    }
-                    if (detail != null) WatchIconButton(Icons.Default.Download, "全部缓存", Modifier.size(30.dp)) { vm.cacheAll(detail.tracks, detail.title) }
-                }
-            }
-        }
+        val tracks = detail?.tracks.orEmpty()
+        WatchCollectionHeader(
+            title = detail?.title ?: title.ifBlank { "歌单详情" },
+            count = detail?.let { it.trackCount.takeIf { count -> count >= 0 } ?: it.tracks.size },
+            artwork = rememberArtworkImageRequest(detail?.artworkUrl, 128),
+            hasTracks = tracks.isNotEmpty(),
+            onBack = onBack,
+            onPlay = { tracks.firstOrNull()?.let { vm.requestPlay(it, sourceQueue = tracks) } },
+            onCache = { if (detail != null) vm.cacheAll(tracks, detail.title) },
+        )
     }
     if (loading && detail == null) item { Box(Modifier.fillMaxWidth().padding(top = 48.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 3.dp) } }
     if (!loading && error != null && detail != null) item {
@@ -1588,17 +1569,7 @@ private fun decodeServerQrImage(value: String) = runCatching {
 }
 
 @Composable private fun SettingsModule(title: String, subtitle: String?, icon: androidx.compose.ui.graphics.vector.ImageVector, open: () -> Unit) =
-    WatchListRow(
-        title = title,
-        subtitle = subtitle,
-        leading = {
-            Box(Modifier.fillMaxSize().background(WatchSurfaceRaised, CircleShape), contentAlignment = Alignment.Center) {
-                Icon(icon, null, Modifier.size(18.dp), tint = WatchAccent)
-            }
-        },
-        trailing = { Icon(Icons.Default.ChevronRight, null, Modifier.size(17.dp), tint = WatchTextSecondary) },
-        onClick = open,
-    )
+    WatchPreference(title, subtitle, icon, onClick = open)
 
 @Composable private fun SettingsSectionLabel(title: String) {
     Text(
@@ -1618,17 +1589,7 @@ private fun decodeServerQrImage(value: String) = runCatching {
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     tint: Color = WatchAccent,
     onClick: () -> Unit,
-) = WatchListRow(
-    title = title,
-    subtitle = value,
-    leading = {
-        Box(Modifier.fillMaxSize().background(WatchSurfaceRaised, CircleShape), contentAlignment = Alignment.Center) {
-            Icon(icon, null, Modifier.size(18.dp), tint = tint)
-        }
-    },
-    trailing = { Icon(Icons.Default.ChevronRight, null, Modifier.size(17.dp), tint = WatchTextSecondary) },
-    onClick = onClick,
-)
+) = WatchPreference(title, value, icon, tint = tint, onClick = onClick)
 
 @Composable private fun SettingsSwitchRow(
     title: String,
@@ -1636,17 +1597,9 @@ private fun decodeServerQrImage(value: String) = runCatching {
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
-) = WatchListRow(
-    title = title,
-    subtitle = subtitle,
-    leading = {
-        Box(Modifier.fillMaxSize().background(WatchSurfaceRaised, CircleShape), contentAlignment = Alignment.Center) {
-            Icon(icon, null, Modifier.size(18.dp), tint = if (checked) WatchAccent else WatchTextSecondary)
-        }
-    },
-    trailing = { Switch(checked, onCheckedChange, modifier = Modifier.width(42.dp).height(26.dp)) },
-    onClick = { onCheckedChange(!checked) },
-)
+) = WatchPreference(title, subtitle, icon, tint = if (checked) WatchAccent else StudioMuted, checked = checked) {
+    onCheckedChange(!checked)
+}
 
 @Composable private fun SettingsActionRow(
     title: String,
@@ -1700,47 +1653,7 @@ private fun decodeServerQrImage(value: String) = runCatching {
     onBack: () -> Unit,
     action: String? = null,
     onAction: () -> Unit = {},
-) {
-    val dimensions = LocalWatchDimensions.current
-    BoxWithConstraints(
-        Modifier.fillMaxWidth().height(38.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        val horizontalInset = if (dimensions.isRound) maxWidth * .14f else 0.dp
-        WatchIconButton(
-            Icons.AutoMirrored.Filled.ArrowBack,
-            "返回",
-            Modifier.align(Alignment.CenterStart)
-                .padding(start = horizontalInset)
-                .size(32.dp),
-            onClick = onBack,
-        )
-        Text(
-            title,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 42.dp + horizontalInset),
-            fontSize = (dimensions.titleSp - 2f).coerceAtLeast(15f).sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center,
-        )
-        action?.let {
-            Surface(
-                onClick = onAction,
-                modifier = Modifier.align(Alignment.CenterEnd).padding(end = horizontalInset),
-                shape = RoundedCornerShape(50),
-                color = WatchSurfaceRaised,
-            ) {
-                Text(
-                    it,
-                    Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                    fontSize = (dimensions.secondarySp + 1f).sp,
-                    color = WatchTextPrimary,
-                )
-            }
-        }
-    }
-}
+) = WatchPageTitle(title, onBack, action, onAction)
 
 @Composable private fun SettingsCenter(nav: NavHostController, onBack: () -> Unit) = WatchLazyColumn(
     Modifier.fillMaxSize().padding(horizontal = LocalWatchDimensions.current.screenPadding), contentPadding = PaddingValues(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -1981,11 +1894,14 @@ private fun formatFileSize(bytes: Long): String = when {
     tint: Color = WatchTextPrimary,
     onClick: () -> Unit,
 ) {
-    Surface(onClick = onClick, color = WatchSurface, shape = RoundedCornerShape(50)) {
-        Row(Modifier.fillMaxWidth().height(40.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(icon, null, Modifier.size(18.dp), tint = tint)
-            Spacer(Modifier.width(8.dp))
-            Text(label, color = tint, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    val interaction = remember { MutableInteractionSource() }
+    Surface(onClick = onClick, interactionSource = interaction, color = Color.Transparent,
+        modifier = Modifier.watchPress(interaction), shape = RoundedCornerShape(13.dp)) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 40.dp).watchHairline(34.dp)
+            .padding(horizontal = 7.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(icon, null, Modifier.size(19.dp), tint = if (tint == WatchTextPrimary) WatchAccent else tint)
+            Spacer(Modifier.width(10.dp))
+            Text(label, color = tint, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -2031,205 +1947,26 @@ private fun formatFileSize(bytes: Long): String = when {
 }
 
 @Composable private fun QueueScreen(queue: List<Track>, currentIndex: Int, reversed: Boolean, state: AppUiState, vm: AppViewModel, onBack: () -> Unit) {
-    val dimensions = LocalWatchDimensions.current
-    var query by remember { mutableStateOf("") }
+    var filtering by remember { mutableStateOf(false) }
     var saveDialog by remember { mutableStateOf(false) }
     var importDialog by remember { mutableStateOf(false) }
     var queueMenu by remember { mutableStateOf(false) }
     var playlistTitle by remember { mutableStateOf("") }
-    var workingEntries by remember(queue) { mutableStateOf(stableQueueEntries(queue)) }
-    var dragInProgress by remember { mutableStateOf(false) }
+
     val selectedIds = remember { mutableStateListOf<String>() }
     val library = state.library
     LaunchedEffect(state.queueImportTitle) { selectedIds.clear() }
-    LaunchedEffect(queue, dragInProgress) {
-        if (!dragInProgress) workingEntries = stableQueueEntries(queue)
-    }
-    val listState = rememberLazyListState()
-    val haptics = LocalHapticFeedback.current
-    val reorderableState = rememberReorderableLazyListState(listState) { from, to ->
-        workingEntries = moveQueueEntry(workingEntries, from.index, to.index)
-        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-    }
-    val currentTrackId = state.currentTrack?.id ?: queue.getOrNull(currentIndex)?.id
-    val shown = remember(workingEntries, query) {
-        workingEntries.withIndex().filter { indexed ->
-            query.isBlank() ||
-                indexed.value.track.title.contains(query, true) ||
-                indexed.value.track.artists.any { artist -> artist.contains(query, true) }
-        }
-    }
-    val queueRowHeight = (dimensions.trackRowHeight - 4.dp).coerceAtLeast(40.dp)
-    Column(
-        Modifier.fillMaxSize().padding(horizontal = dimensions.screenPadding),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        Row(
-            Modifier.fillMaxWidth()
-                .height(30.dp)
-                .padding(horizontal = if (dimensions.isRound) 20.dp else 0.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            WatchIconButton(
-                Icons.AutoMirrored.Filled.ArrowBack,
-                "返回",
-                buttonSize = 30.dp,
-                onClick = onBack,
-            )
-            Text(
-                "播放列表 · ${workingEntries.size}",
-                Modifier.weight(1f).padding(horizontal = 4.dp),
-                fontSize = (dimensions.bodySp + 2f).sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            WatchIconButton(
-                Icons.Default.MoreVert,
-                "播放列表操作",
-                buttonSize = 30.dp,
-                onClick = { queueMenu = true },
-            )
-        }
-        WatchSearchField(
-            query,
-            { query = it },
-            "筛选播放列表",
-            Modifier.fillMaxWidth(),
-            leadingIcon = Icons.Default.Search,
-            heightOverride = 34.dp,
-        )
-        WatchLazyColumn(
-            Modifier.fillMaxWidth().weight(1f),
-            state = listState,
-            rotaryEnabled = !dragInProgress,
-            contentPadding = PaddingValues(top = 1.dp, bottom = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(1.dp),
-        ) {
-            if (workingEntries.isEmpty()) item {
-                Box(
-                    Modifier.fillParentMaxHeight().fillMaxWidth(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("播放列表为空", color = WatchTextSecondary, fontSize = dimensions.bodySp.sp)
-                }
-            } else if (shown.isEmpty()) item {
-                Box(
-                    Modifier.fillParentMaxHeight().fillMaxWidth(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("没有匹配的歌曲", color = WatchTextSecondary, fontSize = dimensions.bodySp.sp)
-                }
-            }
-            items(shown, key = { it.value.stableKey }) { indexed ->
-                val index = indexed.index
-                val entry = indexed.value
-                val track = entry.track
-                ReorderableItem(reorderableState, key = entry.stableKey) { dragging ->
-                    val elevation by animateDpAsState(
-                        if (dragging) 5.dp else 0.dp,
-                        tween(140),
-                        label = "queueElevation",
-                    )
-                    val handleModifier = if (query.isBlank()) {
-                        Modifier.longPressDraggableHandle(
-                            onDragStarted = {
-                                dragInProgress = true
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            },
-                            onDragStopped = {
-                                vm.replaceQueueOrder(workingEntries.map(WatchQueueEntry::track))
-                                dragInProgress = false
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            },
-                        )
-                    } else {
-                        Modifier.alpha(.28f)
-                    }
-                    Surface(
-                        modifier = Modifier
-                            .animateItem(
-                                fadeInSpec = null,
-                                placementSpec = tween(160),
-                                fadeOutSpec = null,
-                            )
-                            .height(queueRowHeight),
-                        shape = RoundedCornerShape(dimensions.rowCornerRadius),
-                        color = if (track.id == currentTrackId) {
-                            WatchAccent.copy(alpha = .12f)
-                        } else {
-                            WatchSurface
-                        },
-                        shadowElevation = elevation,
-                    ) {
-                        Row(
-                            Modifier.fillMaxSize()
-                                .clickable {
-                                    workingEntries.indexOfFirst { it.stableKey == entry.stableKey }
-                                        .takeIf { it >= 0 }
-                                        ?.let(vm::playQueueItem)
-                                }
-                                .padding(start = 5.dp, end = 1.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
-                                if (track.id == currentTrackId) {
-                                    Icon(
-                                        Icons.Default.GraphicEq,
-                                        null,
-                                        tint = WatchAccent,
-                                        modifier = Modifier.size(17.dp),
-                                    )
-                                } else {
-                                    Text(
-                                        "${index + 1}",
-                                        color = WatchTextSecondary,
-                                        fontSize = 10.sp,
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.width(4.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    track.title,
-                                    color = if (track.id == currentTrackId) WatchAccent else WatchTextPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    fontSize = dimensions.bodySp.sp,
-                                )
-                                Text(
-                                    track.artists.joinToString(" / "),
-                                    color = WatchTextSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    fontSize = dimensions.secondarySp.sp,
-                                )
-                            }
-                            Icon(
-                                Icons.Default.DragHandle,
-                                if (query.isBlank()) "拖动排序" else "筛选时不可排序",
-                                Modifier.size(30.dp).then(handleModifier).padding(7.dp),
-                                tint = WatchTextSecondary,
-                            )
-                            WatchIconButton(
-                                Icons.Default.RemoveCircleOutline,
-                                "移除",
-                                buttonSize = 30.dp,
-                            ) {
-                                workingEntries.indexOfFirst { it.stableKey == entry.stableKey }
-                                    .takeIf { it >= 0 }
-                                    ?.let(vm::removeFromQueue)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    WatchQueue(
+        tracks = queue, currentIndex = currentIndex, filtering = filtering,
+        onCloseFilter = { filtering = false }, onMenu = { queueMenu = true },
+        onBack = onBack, onPlay = vm::playQueueItem, onRemove = vm::removeFromQueue,
+        onMove = vm::moveQueueItem,
+    )
     if (queueMenu) WatchSelectionDialog(
         onDismissRequest = { queueMenu = false },
         title = "播放列表操作",
     ) {
+        item { WatchActionRow(Icons.Default.Search, "筛选歌曲") { filtering = true; queueMenu = false } }
         item { WatchActionRow(
             if (reversed) Icons.Default.ArrowDownward else Icons.Default.ArrowUpward,
             if (reversed) "切换为正序" else "切换为倒序",
@@ -2304,23 +2041,7 @@ private fun formatFileSize(bytes: Long): String = when {
     WatchListRow(
         title = value.title,
         subtitle = collectionCountLabel(value.trackCount),
-        leading = {
-            if (artwork != null) {
-                AsyncImage(
-                    model = artwork,
-                    contentDescription = null,
-                    modifier = Modifier.fillMaxSize().clip(CircleShape).background(WatchSurfaceRaised),
-                    contentScale = ContentScale.Crop,
-                )
-            } else {
-                Box(
-                    Modifier.fillMaxSize().background(WatchSurfaceRaised, CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.QueueMusic, null, Modifier.size(18.dp), tint = WatchAccent)
-                }
-            }
-        },
+        leading = { CollectionCover(artwork, Modifier.fillMaxSize()) },
         trailing = { Icon(Icons.Default.ChevronRight, null, Modifier.size(17.dp), tint = WatchTextSecondary) },
         onClick = open,
     )

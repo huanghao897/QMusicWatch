@@ -12,7 +12,8 @@ import com.ronan.qmusicwatch.playback.mediaButtonSkipDelta
 import com.ronan.qmusicwatch.download.canResumePartialDownload
 import com.ronan.qmusicwatch.model.QUALITY_LEGACY_UNKNOWN
 import com.ronan.qmusicwatch.model.qualityShortLabel
-import com.ronan.qmusicwatch.ui.moveQueueEntry
+import com.ronan.qmusicwatch.ui.queueEdgeVelocity
+import com.ronan.qmusicwatch.ui.queueTargetIndex
 import com.ronan.qmusicwatch.ui.stableQueueEntries
 
 class QueueTest {
@@ -29,23 +30,19 @@ class QueueTest {
         assertEquals(-1, mediaButtonSkipDelta(KeyEvent.KEYCODE_MEDIA_PREVIOUS))
         assertEquals(null, mediaButtonSkipDelta(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
     }
-    @Test fun edgeScrollDirectionMatchesViewportEdges() {
-        assertEquals(-1, queueEdgeScrollDirection(20f, 480, 72f))
-        assertEquals(0, queueEdgeScrollDirection(240f, 480, 72f))
-        assertEquals(1, queueEdgeScrollDirection(470f, 480, 72f))
-    }
-    @Test fun dragReordersImmediatelyAfterHalfRow() {
-        assertEquals(0, queueReorderStep(29f, 60))
-        assertEquals(1, queueReorderStep(30f, 60))
-        assertEquals(-1, queueReorderStep(-31f, 60))
+    @Test fun autoScrollAcceleratesOnlyAtTheEdges() {
+        assertEquals(-6f, queueEdgeVelocity(-1f, 480, 72f))
+        assertEquals(0f, queueEdgeVelocity(240f, 480, 72f))
+        assertEquals(6f, queueEdgeVelocity(480f, 480, 72f))
+        assertEquals(1.5f, queueEdgeVelocity(444f, 480, 72f))
     }
 
-    @Test fun previewCanCrossSeveralRowsWithoutLosingOrder() {
-        var queue = listOf(Track("a", "A"), Track("b", "B"), Track("c", "C"), Track("d", "D"))
-        queue = moveQueuePreview(queue, 0, 1)
-        queue = moveQueuePreview(queue, 1, 2)
-        queue = moveQueuePreview(queue, 2, 3)
-        assertEquals(listOf("b", "c", "d", "a"), queue.map(Track::id))
+    @Test fun crossingRowsAndReversingAlwaysUsesTheStartingOrder() {
+        val start = listOf("a", "b", "c", "d", "e")
+        assertEquals(listOf("b", "c", "d", "a", "e"), movedQueue(start, 0, 3))
+        assertEquals(listOf("b", "a", "c", "d", "e"), movedQueue(start, 0, 1))
+        assertEquals(start, movedQueue(start, 0, 0))
+        assertEquals(listOf("e", "a", "b", "c", "d"), movedQueue(start, 4, 0))
     }
 
     @Test fun queueUiKeysStayUniqueWhenTheSameTrackAppearsTwice() {
@@ -53,7 +50,7 @@ class QueueTest {
         assertEquals(listOf("a#0", "a#1", "b#0"), entries.map { it.stableKey })
         assertEquals(
             listOf("a#1", "b#0", "a#0"),
-            moveQueueEntry(entries, 0, 2).map { it.stableKey },
+            movedQueue(entries, 0, 2).map { it.stableKey },
         )
     }
 
@@ -84,11 +81,11 @@ class QueueTest {
         assertEquals(1, nextQueueIndex(3, 2, 1, "shuffle", true, 1))
     }
 
-    @Test fun dragUsesMeasuredRowHeightAndVisibleQueueOrder() {
-        val visible = listOf(1, 4, 7, 9)
-        assertEquals(7, queueDropIndex(visible, 1, 76f, 60))
-        assertEquals(1, queueDropIndex(visible, 1, -200f, 60))
-        assertEquals(9, queueDropIndex(visible, 1, 500f, 60))
+    @Test fun dropTargetUsesMeasuredCentersAndIgnoresBoundaryJitter() {
+        assertEquals(2, queueTargetIndex(61f, 2, 30f, 3, 90f, 5f))
+        assertEquals(3, queueTargetIndex(66f, 2, 30f, 3, 90f, 5f))
+        assertEquals(6, queueTargetIndex(283f, 2, 30f, 6, 270f, 5f))
+        assertEquals(2, queueTargetIndex(29f, 6, 270f, 2, 30f, 5f))
     }
 
     @Test fun profileCacheRefreshesOnlyWhenMissingWrongAccountOrExpired() {

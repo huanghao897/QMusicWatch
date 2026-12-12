@@ -124,8 +124,8 @@ fun WatchSearchField(
     val dimensions = LocalWatchDimensions.current
     Surface(
         modifier = modifier.height(heightOverride ?: dimensions.searchHeight),
-        shape = RoundedCornerShape(dimensions.searchCornerRadius),
-        color = WatchSurface,
+        shape = RoundedCornerShape(if (dimensions.isRound) dimensions.searchCornerRadius else 14.dp),
+        color = StudioSurface,
     ) {
         BasicTextField(
             value = value,
@@ -199,16 +199,13 @@ fun WatchSectionHeader(
         )
         action?.let {
             Surface(
-                onClick = onAction,
-                shape = RoundedCornerShape(50),
-                color = WatchSurfaceRaised,
+                onClick = onAction, shape = RoundedCornerShape(12.dp),
+                color = Color.Transparent,
             ) {
                 Text(
-                    it,
-                    Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                    color = WatchTextPrimary,
-                    fontSize = (dimensions.secondarySp + 1f).sp,
-                    maxLines = 1,
+                    it, Modifier.padding(horizontal = 5.dp, vertical = 7.dp),
+                    color = WatchAccent, fontSize = dimensions.secondarySp.sp,
+                    fontWeight = FontWeight.Medium, maxLines = 1,
                 )
             }
         }
@@ -229,13 +226,13 @@ fun WatchListRow(
     val rowModifier = modifier
         .fillMaxWidth()
         .then(if (onClick != null) Modifier.watchPress(interaction) else Modifier)
-        .height(dimensions.trackRowHeight)
-        .clip(RoundedCornerShape(dimensions.rowCornerRadius))
-        .background(WatchSurface, RoundedCornerShape(dimensions.rowCornerRadius))
+        .heightIn(min = dimensions.trackRowHeight)
+        .watchHairline(if (leading != null) dimensions.artworkSize + 12.dp else 7.dp)
+        .clip(RoundedCornerShape(13.dp))
         .then(if (onClick != null) Modifier.combinedClickable(
             interactionSource = interaction, indication = LocalIndication.current, onClick = onClick,
         ) else Modifier)
-        .padding(horizontal = 8.dp)
+        .padding(horizontal = 5.dp, vertical = 3.dp)
     Row(rowModifier, verticalAlignment = Alignment.CenterVertically) {
         leading?.let {
             Box(Modifier.size(dimensions.artworkSize), content = it)
@@ -275,8 +272,8 @@ fun WatchPrimaryButton(
         onClick = onClick,
         enabled = enabled,
         modifier = modifier.height(dimensions.touchTarget),
-        shape = RoundedCornerShape(50),
-        color = if (outlined) WatchSurface else WatchAccent,
+        shape = RoundedCornerShape(if (dimensions.isRound) 50 else 35),
+        color = if (outlined) StudioSurface else WatchAccent,
         contentColor = if (outlined) WatchTextPrimary else Color(0xFF06131B),
         border = if (outlined) androidx.compose.foundation.BorderStroke(1.dp, WatchDivider) else null,
     ) {
@@ -381,7 +378,7 @@ fun WatchSelectionDialog(
                         WatchIconButton(
                             icon = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "返回",
-                            containerColor = WatchSurface.copy(alpha = .82f),
+                            containerColor = Color.Transparent,
                             onClick = onDismissRequest,
                         )
                         Text(title, Modifier.weight(1f).padding(start = 4.dp), color = WatchTextPrimary,
@@ -394,6 +391,7 @@ fun WatchSelectionDialog(
                         Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             WatchLazyColumn(
                                 modifier = Modifier.fillMaxWidth().weight(1f),
+                                roundEdges = false,
                                 contentPadding = PaddingValues(vertical = 2.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
@@ -417,7 +415,7 @@ fun WatchSelectionRow(
     onClick: () -> Unit,
 ) {
     val fill = animateColorAsState(
-        if (selected) Color(0xFF182D3C) else WatchSurface, tween(170), label = "selectedOption",
+        if (selected) StudioSelection else Color.Transparent, tween(170), label = "selectedOption",
     )
     val interaction = remember { MutableInteractionSource() }
     Surface(
@@ -425,8 +423,9 @@ fun WatchSelectionRow(
         interactionSource = interaction,
         enabled = enabled,
         modifier = Modifier.fillMaxWidth().height(40.dp).watchPress(interaction),
-        shape = RoundedCornerShape(17.dp),
+        shape = RoundedCornerShape(13.dp),
         color = fill.value,
+        contentColor = WatchTextPrimary,
         tonalElevation = 0.dp,
     ) {
         Row(
@@ -436,7 +435,7 @@ fun WatchSelectionRow(
             Text(
                 text = title,
                 modifier = Modifier.weight(1f),
-                color = WatchTextPrimary.copy(alpha = if (enabled) 1f else .38f),
+                color = if (selected && enabled) WatchAccent else WatchTextPrimary.copy(alpha = if (enabled) 1f else .38f),
                 fontSize = 12.sp,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                 maxLines = 1,

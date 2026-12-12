@@ -162,6 +162,8 @@ private fun ExpressiveMediaButton(
     onClick: () -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
+    val pressed by interactionSource.collectIsPressedAsState()
+    val halo by animateFloatAsState(if (pressed) .22f else 0f, tween(if (pressed) 75 else 180), label = "skipHalo")
     Surface(
         modifier = Modifier
             .size(size)
@@ -175,11 +177,11 @@ private fun ExpressiveMediaButton(
                 onClick()
             },
         shape = RoundedCornerShape(16.dp),
-        color = accent.copy(alpha = .24f),
+        color = accent.copy(alpha = halo),
         contentColor = WatchTextPrimary,
     ) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Icon(icon, contentDescription, Modifier.size(23.dp), tint = WatchTextPrimary)
+            Icon(icon, contentDescription, Modifier.size(29.dp), tint = if (pressed) accent else WatchTextPrimary)
         }
     }
 }

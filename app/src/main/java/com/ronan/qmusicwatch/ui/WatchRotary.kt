@@ -20,9 +20,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
@@ -38,6 +43,7 @@ import com.ronan.qmusicwatch.input.WatchRotaryEvent
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
+internal val LocalMiniPlayerVisible = compositionLocalOf { false }
 internal val LocalWatchRotaryDispatcher = staticCompositionLocalOf<WatchRotaryDispatcher?> { null }
 internal val LocalWatchRotaryPriority = staticCompositionLocalOf { 0 }
 internal val LocalWatchRotaryReversed = staticCompositionLocalOf { false }
@@ -151,6 +157,7 @@ internal fun WatchLazyColumn(
     verticalArrangement: Arrangement.Vertical = Arrangement.Top,
     horizontalAlignment: Alignment.Horizontal = Alignment.Start,
     rotaryEnabled: Boolean = true,
+    roundEdges: Boolean = true,
     content: LazyListScope.() -> Unit,
 ) {
     val reversed = LocalWatchRotaryReversed.current
@@ -162,6 +169,26 @@ internal fun WatchLazyColumn(
             true
         }
     }
-    LazyColumn(modifier, state, contentPadding, verticalArrangement = verticalArrangement,
+    // The last row needs to be scrollable above the bottom arc. Dialogs already
+    // supply their own safe insets; avoid adding a second one there.
+    val round = roundEdges && LocalWatchDimensions.current.isRound && !LocalMiniPlayerVisible.current
+    val safeInset = LocalWatchScreenBounds.current.height * .18f
+    val padding = if (round) PaddingValues(
+        start = contentPadding.calculateLeftPadding(LayoutDirection.Ltr),
+        top = contentPadding.calculateTopPadding(),
+        end = contentPadding.calculateRightPadding(LayoutDirection.Ltr),
+        bottom = maxOf(contentPadding.calculateBottomPadding(), safeInset),
+    ) else contentPadding
+    val edge = if (!round) Modifier else Modifier.drawWithCache {
+        val fade = Brush.verticalGradient(
+            listOf(Color.Transparent, Color.Black.copy(alpha = .90f)),
+            startY = size.height - minOf(size.height * .26f, safeInset.toPx()), endY = size.height,
+        )
+        onDrawWithContent {
+            drawContent()
+            if (state.canScrollForward) drawRect(fade)
+        }
+    }
+    LazyColumn(modifier.then(edge), state, padding, verticalArrangement = verticalArrangement,
         horizontalAlignment = horizontalAlignment, content = content)
 }

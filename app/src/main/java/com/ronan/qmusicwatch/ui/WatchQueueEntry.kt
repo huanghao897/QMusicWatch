@@ -1,6 +1,8 @@
 package com.ronan.qmusicwatch.ui
 
+import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.runtime.Immutable
+import kotlin.math.abs
 import com.ronan.qmusicwatch.model.Track
 
 @Immutable
@@ -18,15 +20,26 @@ internal fun stableQueueEntries(tracks: List<Track>): List<WatchQueueEntry> {
     }
 }
 
-internal fun moveQueueEntry(
-    entries: List<WatchQueueEntry>,
-    fromIndex: Int,
-    toIndex: Int,
-): List<WatchQueueEntry> {
-    if (fromIndex !in entries.indices || toIndex !in entries.indices || fromIndex == toIndex) {
-        return entries
-    }
-    return entries.toMutableList().apply {
-        add(toIndex, removeAt(fromIndex))
-    }
+/** Lazy offsets start after contentPadding; touch coordinates start at the screen edge. */
+internal fun LazyListLayoutInfo.queueTarget(center: Float, previous: Int, tolerance: Float): Int {
+    val point = center + viewportStartOffset
+    val closest = visibleItemsInfo.minByOrNull { abs(it.offset + it.size * .5f - point) }
+        ?: return previous
+    val old = visibleItemsInfo.firstOrNull { it.index == previous } ?: return closest.index
+    return queueTargetIndex(
+        point, previous, old.offset + old.size * .5f,
+        closest.index, closest.offset + closest.size * .5f, tolerance,
+    )
+}
+
+internal fun queueTargetIndex(
+    point: Float, previous: Int, oldCenter: Float, nearest: Int, newCenter: Float, tolerance: Float,
+): Int = if (abs(newCenter - point) + tolerance < abs(oldCenter - point)) nearest else previous
+
+/** Signed speed in rows per second, ramped up towards the edge. */
+internal fun queueEdgeVelocity(y: Float, height: Int, band: Float): Float {
+    if (height <= 0 || band <= 0f) return 0f
+    val extent = minOf(band, height / 3f)
+    val depth = (1f - minOf(y, height - y) / extent).coerceIn(0f, 1f)
+    return depth * depth * if (y < height * .5f) -6f else 6f
 }

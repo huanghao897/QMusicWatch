@@ -2,24 +2,20 @@ package com.ronan.qmusicwatch.ui
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.Icon
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -35,34 +31,20 @@ internal fun Modifier.watchPress(source: MutableInteractionSource, compressed: F
 @Composable
 internal fun WatchHomeHeader(onSearch: () -> Unit) {
     val d = LocalWatchDimensions.current
-    val source = remember { MutableInteractionSource() }
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-        Row(
-            Modifier.heightIn(min = 32.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            SoundMark(Modifier.size(19.dp, 17.dp), animate = false)
-            Text("QMusic", color = WatchTextPrimary, fontSize = d.titleSp.sp, fontWeight = FontWeight.Bold, letterSpacing = (-.55).sp)
-        }
-        Spacer(Modifier.height(d.itemSpacing))
-        Surface(
-            onClick = onSearch,
-            interactionSource = source,
-            modifier = Modifier.fillMaxWidth().height(d.searchHeight).watchPress(source),
-            color = WatchSurface,
-            shape = CircleShape,
-            border = BorderStroke(1.dp, WatchAccent.copy(alpha = .15f)),
-        ) {
-            Row(
-                Modifier.fillMaxSize().padding(horizontal = 9.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.Default.Search, null, Modifier.size(d.iconSize), tint = WatchAccent)
-                Text("搜索音乐", color = WatchTextPrimary, fontSize = d.bodySp.sp,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
+    val screen = LocalWatchScreenBounds.current
+    val narrow = screen.width < 220.dp
+    val width = if (d.isRound) screen.width * (if (narrow) .66f else .60f) else screen.width
+    Row(
+        Modifier.fillMaxWidth().wrapContentWidth(Alignment.CenterHorizontally).width(width)
+            .heightIn(min = d.touchTarget).padding(horizontal = if (d.isRound) 0.dp else 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        SoundMark(Modifier.size(20.dp, 17.dp), animate = false)
+        Text("QMusic", modifier = Modifier.weight(1f), color = WatchTextPrimary,
+            fontSize = d.titleSp.coerceAtMost(if (narrow) 15f else 17f).sp, fontWeight = FontWeight.Bold,
+            maxLines = 1, letterSpacing = (-.55).sp)
+        WatchIconButton(Icons.Default.Search, "搜索音乐", tint = WatchAccent,
+            containerColor = if (d.isRound) Color.Transparent else StudioSurface, buttonSize = 38.dp, onClick = onSearch)
     }
 }

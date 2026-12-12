@@ -39,19 +39,19 @@ internal fun WatchTrackTile(
     val interaction = remember { MutableInteractionSource() }
     val current = track.id == LocalCurrentTrackId.current
     val surface = animateColorAsState(
-        if (current) Color(0xFF152939) else WatchSurface, tween(200), label = "trackSurface",
+        if (current) StudioSelection else Color.Transparent, tween(200), label = "trackSurface",
     )
     Surface(
         onClick = onPlay, interactionSource = interaction,
         modifier = Modifier.fillMaxWidth().height(d.trackRowHeight).watchPress(interaction),
-        shape = RoundedCornerShape(d.rowCornerRadius), color = surface.value,
+        shape = RoundedCornerShape(if (d.isRound) 16.dp else 12.dp), color = surface.value,
     ) {
         Row(
             Modifier.fillMaxSize().padding(start = 5.dp, end = 1.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(Modifier.size(d.artworkSize)) {
-                Box(Modifier.fillMaxSize().clip(CircleShape).background(WatchSurfaceRaised), contentAlignment = Alignment.Center) {
+                Box(Modifier.fillMaxSize().clip(RoundedCornerShape(10.dp)).background(StudioSurface), contentAlignment = Alignment.Center) {
                     if (!current) Icon(Icons.Default.MusicNote, null, Modifier.size(d.iconSize), tint = WatchTextSecondary)
                     if (artwork != null) AsyncImage(
                         model = artwork, contentDescription = null,
@@ -64,7 +64,7 @@ internal fun WatchTrackTile(
                 }
                 if (liked) {
                     Icon(Icons.Default.Favorite, "已喜欢", Modifier.align(Alignment.BottomEnd)
-                        .size(14.dp).background(surface.value, CircleShape).padding(1.5.dp), tint = WatchLike)
+                        .size(14.dp).background(if (current) StudioSelection else Color.Black, CircleShape).padding(1.5.dp), tint = WatchLike)
                 }
             }
             Spacer(Modifier.width(8.dp))

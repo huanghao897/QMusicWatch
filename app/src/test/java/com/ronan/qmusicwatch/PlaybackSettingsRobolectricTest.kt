@@ -323,6 +323,26 @@ class PlaybackSettingsRobolectricTest {
         assertEquals(NetworkType.CONNECTED, work().constraints.requiredNetworkType)
     }
 
+    @Test fun dragChangesOnlyTheQueueAndRejectsASecondDropFromTheOldOrder() = runBlocking {
+        val next = track.copy(id = "003OUlho2HcRHC", title = "Other")
+        val last = track.copy(id = "track-3", title = "Last")
+        val initial = listOf(track, next, last)
+        val expected = listOf(next, last, track)
+        app.settings.setPlaybackSnapshot(Json.encodeToString(PlaybackSnapshot(
+            track = track, queue = initial, positionMs = 42_000, ownerAccountId = "test-owner",
+        )))
+        val vm = viewModel()
+        awaitCondition { vm.queue.value == initial && vm.queueIndex.value == 0 }
+        vm.moveQueueItem(initial, 0, 2)
+        vm.moveQueueItem(initial, 1, 0)
+        assertEquals(expected, vm.queue.value)
+        assertEquals(2, vm.queueIndex.value)
+        assertEquals(track.id, vm.state.value.currentTrack?.id)
+        awaitCondition { savedPlayback().queue == expected }
+        assertEquals(42_000L, savedPlayback().positionMs)
+        assertTrue(streamRequests.isEmpty())
+    }
+
     @Test fun foregroundSkipUsesSavedLoopModeWithoutAnIndividualCollector() = runBlocking {
         val other = track.copy(id = "003OUlho2HcRHC", title = "Other")
         app.settings.setPlayMode("loop_all")

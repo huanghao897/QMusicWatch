@@ -7,6 +7,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -15,7 +16,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
@@ -31,7 +31,10 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
+import kotlin.math.cos
+import kotlin.math.sin
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -149,68 +152,61 @@ internal fun WatchVolumeContent(
                 )
             },
     ) {
-        Text(
-            "音量",
-            Modifier.align(Alignment.TopCenter).padding(top = if (dimensions.isRound) maxHeight * .075f else 12.dp),
-            color = WatchTextPrimary,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
-        WatchIconButton(
-            Icons.AutoMirrored.Filled.ArrowBack,
-            "返回",
-            Modifier.align(Alignment.TopStart)
-                .padding(
-                    start = if (dimensions.isRound) maxWidth * .16f else 6.dp,
-                    top = if (dimensions.isRound) maxHeight * .15f else 5.dp,
-                ).size(30.dp),
-            containerColor = Color.Transparent,
-            onClick = onDismiss,
-        )
-        Column(
-            Modifier.align(Alignment.Center).width(minOf(maxWidth * .72f, 184.dp)),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Icon(
-                when {
-                    volume?.muted == true || volume?.percent == 0 -> Icons.Default.VolumeOff
-                    volume?.percent?.let { it < 50 } == true -> Icons.AutoMirrored.Filled.VolumeDown
-                    else -> Icons.AutoMirrored.Filled.VolumeUp
-                },
-                null,
-                Modifier.size(22.dp),
-                tint = WatchTextPrimary,
-            )
-            AnimatedContent(
-                targetState = volume?.percent,
-                transitionSpec = { fadeIn(tween(120)) togetherWith fadeOut(tween(90)) },
-                label = "touchVolumePercent",
-            ) { percent ->
-                Text(
-                    percent?.let { "$it%" } ?: "—",
-                    color = WatchTextPrimary,
-                    fontSize = 30.sp,
-                    fontWeight = FontWeight.Medium,
-                    textAlign = TextAlign.Center,
-                    style = TextStyle(fontFeatureSettings = "tnum"),
-                    maxLines = 1,
-                )
+        val dial = minOf(maxWidth, maxHeight, 300.dp)
+        val tiny = dial < 220.dp
+        Box(Modifier.align(Alignment.Center).size(dial)) {
+            // The arc is read-only. A tap on a tick must never set absolute volume.
+            Canvas(Modifier.fillMaxSize()) {
+                val radius = size.minDimension * .45f
+                for (i in 0..48) {
+                    val theta = Math.toRadians(145.0 + i * 250.0 / 48)
+                    val direction = Offset(cos(theta).toFloat(), sin(theta).toFloat())
+                    val fractionLit = (animatedFraction * 49 - i).coerceIn(0f, 1f)
+                    val length = (if (i % 6 == 0) 10.dp else 6.dp).toPx()
+                    val color = androidx.compose.ui.graphics.lerp(Color(0xFF27313C), WatchAccent, fractionLit)
+                    drawLine(color, center + direction * (radius - length), center + direction * radius,
+                        strokeWidth = 2.4.dp.toPx(), cap = StrokeCap.Round)
+                }
             }
-            LinearProgressIndicator(
-                progress = { animatedFraction },
-                modifier = Modifier.width(112.dp).height(3.dp),
-                color = WatchTextPrimary,
-                trackColor = WatchDivider,
+            WatchIconButton(
+                Icons.AutoMirrored.Filled.ArrowBack, "返回",
+                Modifier.align(Alignment.TopStart).padding(start = dial * .18f, top = dial * .24f),
+                buttonSize = 36.dp, containerColor = Color.Transparent, onClick = onDismiss,
             )
-            Spacer(Modifier.height(2.dp))
-            Surface(
-                shape = RoundedCornerShape(22.dp),
-                color = Color.White.copy(alpha = .08f),
-                tonalElevation = 0.dp,
+            Column(
+                Modifier.align(Alignment.Center).padding(bottom = dial * .10f),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Row(Modifier.width(160.dp).height(44.dp), verticalAlignment = Alignment.CenterVertically) {
-                    listOf(-1, 1).forEach { direction ->
+                Text("音量", color = StudioMuted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Icon(
+                    when {
+                        volume?.muted == true || volume?.percent == 0 -> Icons.Default.VolumeOff
+                        volume?.percent?.let { it < 50 } == true -> Icons.AutoMirrored.Filled.VolumeDown
+                        else -> Icons.AutoMirrored.Filled.VolumeUp
+                    },
+                    null, Modifier.size(if (tiny) 18.dp else 23.dp), tint = WatchAccent,
+                )
+                AnimatedContent(
+                    targetState = volume?.percent,
+                    transitionSpec = { fadeIn(tween(120)) togetherWith fadeOut(tween(90)) },
+                    label = "touchVolumePercent",
+                ) { percent ->
+                    Text(
+                        percent?.let { "$it%" } ?: "—", color = WatchTextPrimary,
+                        fontSize = if (tiny) 30.sp else 36.sp, fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center, style = TextStyle(fontFeatureSettings = "tnum"),
+                        maxLines = 1, letterSpacing = (-1).sp,
+                    )
+                }
+            }
+            Surface(
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = dial * .14f),
+                shape = RoundedCornerShape(if (dimensions.isRound) 22.dp else 15.dp),
+                color = StudioSurface,
+            ) {
+                Row(Modifier.width(dial * .56f).height(if (tiny) 40.dp else 44.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    for (direction in listOf(-1, 1)) {
                         if (direction == 1) Box(Modifier.width(1.dp).height(18.dp).background(WatchDivider))
                         val enabled = canStepDeviceVolume(volume, direction)
                         Box(
