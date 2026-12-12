@@ -30,11 +30,10 @@ class SettingsStoreTest {
         assertEquals("left", normalizeLyricAlignment("invalid"))
     }
 
-    @Test fun lyricTimePillIsVisibleOnlyForTheManualFocusedTimedLine() {
-        assertEquals(true, showLyricTimePill(index = 3, focusedIndex = 3, manualSelection = true, timeMs = 12_000))
-        assertEquals(false, showLyricTimePill(index = 2, focusedIndex = 3, manualSelection = true, timeMs = 10_000))
-        assertEquals(false, showLyricTimePill(index = 3, focusedIndex = 3, manualSelection = false, timeMs = 12_000))
-        assertEquals(false, showLyricTimePill(index = 3, focusedIndex = 3, manualSelection = true, timeMs = -1))
+    @Test fun lyricFeatherScalesWithTextButNeverExceedsThePhysicalLimit() {
+        assertEquals(0f, lyricFeatherWidth(0f, 26f))
+        assertEquals(10f, lyricFeatherWidth(100f, 26f))
+        assertEquals(26f, lyricFeatherWidth(600f, 26f))
     }
 
     @Test fun lyricCandidateUsesTheLineClosestToViewportCenter() {
@@ -55,11 +54,10 @@ class SettingsStoreTest {
         assertEquals(0, lyricCenterScrollOffset(viewportStart = 0, viewportEnd = 0, itemSize = 60))
     }
 
-    @Test fun lyricProgressUsesAClampedFeatheredBand() {
-        assertEquals(0f to .018f, lyricProgressBand(0f))
-        assertEquals(.482f to .518f, lyricProgressBand(.5f))
-        assertEquals(.982f to 1f, lyricProgressBand(1f))
-        assertEquals(0f to .1f, lyricProgressBand(-2f, feather = .5f))
+    @Test fun partialTranslationNeverLeavesAnEmptyLine() {
+        assertEquals(true to false, lyricLayers(false, true, false))
+        assertEquals(false to true, lyricLayers(false, true, true))
+        assertEquals(true to true, lyricLayers(true, true, true))
     }
 
     @Test fun lyricTimeUsesOfficialTwoDigitMinuteFormat() {

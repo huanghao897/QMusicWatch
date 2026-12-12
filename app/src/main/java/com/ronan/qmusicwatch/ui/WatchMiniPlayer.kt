@@ -1,5 +1,12 @@
 package com.ronan.qmusicwatch.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -16,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
@@ -64,13 +72,14 @@ internal fun WatchMiniPlayerContent(
     val rowHeight = dimensions.touchTarget
     val roundWidth = roundWatchContentWidth(screen, screen.height - height, screen.height - height + rowHeight)
     val shape = if (round) remember(screen) { RoundMiniPlayerShape(screen) } else RectangleShape
+    val backdrop = remember { Brush.horizontalGradient(listOf(Color(0xFF20303B), Color(0xFF151C22))) }
     Surface(
         modifier = Modifier.fillMaxWidth().height(height),
         shape = shape,
         color = WatchSurfaceRaised,
         tonalElevation = 0.dp,
     ) {
-        Box(Modifier.fillMaxSize().clickable(onClick = onOpen)) {
+        Box(Modifier.fillMaxSize().background(backdrop).clickable(onClick = onOpen)) {
             Row(
                 modifier = if (round) Modifier.align(Alignment.TopCenter).width(roundWidth).height(rowHeight)
                     else Modifier.align(Alignment.Center).fillMaxWidth().height(rowHeight).padding(horizontal = dimensions.screenPadding),
@@ -87,12 +96,22 @@ internal fun WatchMiniPlayerContent(
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
                     Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         fontSize = if (round) 10.sp else dimensions.bodySp.sp, fontWeight = FontWeight.SemiBold)
-                    Text(preview, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        fontSize = if (round) 8.sp else dimensions.secondarySp.sp, color = WatchTextSecondary)
+                    AnimatedContent(
+                        targetState = preview,
+                        transitionSpec = {
+                            (fadeIn(tween(170)) + slideInVertically(tween(170)) { it / 3 }) togetherWith
+                                (fadeOut(tween(120)) + slideOutVertically(tween(160)) { -it / 3 })
+                        },
+                        label = "miniLyric",
+                    ) {
+                        Text(it, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            fontSize = if (round) 8.sp else dimensions.secondarySp.sp, color = WatchTextSecondary)
+                    }
                 }
                 WatchIconButton(
                     if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
                     if (playing) "暂停" else "播放",
+                    tint = WatchAccent,
                     buttonSize = rowHeight,
                     containerColor = Color.Transparent,
                     onClick = onPlayPause,

@@ -1,5 +1,8 @@
 package com.ronan.qmusicwatch.ui
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.BasicTooltipBox
 import androidx.compose.foundation.BasicTooltipState
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -84,12 +87,16 @@ fun WatchIconButton(
 ) {
     val dimensions = LocalWatchDimensions.current
     val haptics = LocalHapticFeedback.current
+    val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = modifier
             .size(buttonSize ?: dimensions.touchTarget)
+            .watchPress(interaction, .88f)
             .clip(CircleShape)
             .background(containerColor, CircleShape)
             .combinedClickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
                 role = Role.Button,
                 onClick = onClick,
                 onLongClick = watchLongClickAction(onLongClick) {
@@ -218,12 +225,16 @@ fun WatchListRow(
     onClick: (() -> Unit)? = null,
 ) {
     val dimensions = LocalWatchDimensions.current
+    val interaction = remember { MutableInteractionSource() }
     val rowModifier = modifier
         .fillMaxWidth()
+        .then(if (onClick != null) Modifier.watchPress(interaction) else Modifier)
         .height(dimensions.trackRowHeight)
         .clip(RoundedCornerShape(dimensions.rowCornerRadius))
         .background(WatchSurface, RoundedCornerShape(dimensions.rowCornerRadius))
-        .then(if (onClick != null) Modifier.combinedClickable(onClick = onClick) else Modifier)
+        .then(if (onClick != null) Modifier.combinedClickable(
+            interactionSource = interaction, indication = LocalIndication.current, onClick = onClick,
+        ) else Modifier)
         .padding(horizontal = 8.dp)
     Row(rowModifier, verticalAlignment = Alignment.CenterVertically) {
         leading?.let {
@@ -405,12 +416,17 @@ fun WatchSelectionRow(
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
+    val fill = animateColorAsState(
+        if (selected) Color(0xFF182D3C) else WatchSurface, tween(170), label = "selectedOption",
+    )
+    val interaction = remember { MutableInteractionSource() }
     Surface(
         onClick = onClick,
+        interactionSource = interaction,
         enabled = enabled,
-        modifier = Modifier.fillMaxWidth().height(40.dp),
-        shape = RoundedCornerShape(12.dp),
-        color = if (selected) WatchTextPrimary.copy(alpha = .13f) else WatchSurface,
+        modifier = Modifier.fillMaxWidth().height(40.dp).watchPress(interaction),
+        shape = RoundedCornerShape(17.dp),
+        color = fill.value,
         tonalElevation = 0.dp,
     ) {
         Row(
@@ -431,7 +447,7 @@ fun WatchSelectionRow(
                     imageVector = if (selected) Icons.Default.Check else Icons.Default.Lock,
                     contentDescription = null,
                     modifier = Modifier.size(17.dp),
-                    tint = WatchTextPrimary.copy(alpha = if (enabled) 1f else .38f),
+                    tint = if (enabled) WatchAccent else WatchTextPrimary.copy(alpha = .38f),
                 )
             }
         }
