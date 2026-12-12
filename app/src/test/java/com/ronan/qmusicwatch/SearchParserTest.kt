@@ -4,9 +4,7 @@ import com.ronan.qmusicwatch.network.parseSearchTrack
 import com.ronan.qmusicwatch.network.isUsableQqSongMid
 import com.ronan.qmusicwatch.network.QqBusinessException
 import com.ronan.qmusicwatch.network.QqResponseException
-import com.ronan.qmusicwatch.network.QqSearchCursor
 import com.ronan.qmusicwatch.network.QqSearchKind
-import com.ronan.qmusicwatch.network.QqSearchSource
 import com.ronan.qmusicwatch.network.parseQqSearchCollection
 import com.ronan.qmusicwatch.network.parseQqSearchPage
 import com.ronan.qmusicwatch.network.normalizeHttpsUrl
@@ -30,26 +28,25 @@ class SearchParserTest {
     private fun json(value: String) = Json.parseToJsonElement(value).jsonObject
 
     @Test fun paginationUsesRawPageSizeInsteadOfSuccessfullyParsedCount() {
-        val cursor = QqSearchCursor(QqSearchSource.Web, 2)
         fun page(count: Int) = parseQqSearchPage(
-            json("""{"song":{"list":[${List(count) { "{}" }.joinToString(",")}]}}"""), QqSearchKind.Track, cursor,
+            json("""{"body":{"item_song":[${List(count) { "{}" }.joinToString(",")}]},"meta":{"sum":40,"perpage":20}}"""),
+            QqSearchKind.Track, 2,
         )
-        assertEquals("Web:3", page(20).nextCursor)
-        assertEquals(null, page(19).nextCursor)
+        assertEquals("3", page(19).nextCursor)
+        assertEquals(null, page(20).nextCursor)
     }
 
     @Test fun liteSearchUsesOnlyTheRequestedBucketAndServerNextPage() {
         for (kind in QqSearchKind.entries) {
             val page = parseQqSearchPage(json("""{"body":{"${kind.modernKey}":[{}]},"meta":{"nextpage":4,"sum":1}}"""),
-                kind, QqSearchCursor(QqSearchSource.Lite, 1))
+                kind, 1)
             assertEquals(1, page.items.size)
-            assertEquals(QqSearchCursor(QqSearchSource.Lite, 4), QqSearchCursor.decode(page.nextCursor!!))
+            assertEquals("4", page.nextCursor)
         }
     }
 
     @Test fun missingOrRejectedResultsAreNotAnExplicitEmptyPage() {
-        val cursor = QqSearchCursor(QqSearchSource.Lite, 1)
-        fun parse(body: String) = parseQqSearchPage(json(body), QqSearchKind.Playlist, cursor)
+        fun parse(body: String) = parseQqSearchPage(json(body), QqSearchKind.Playlist, 1)
         assertEquals(null, parse("""{"body":{"item_songlist":[]},"meta":{"nextpage":-1}}""").nextCursor)
         assertThrows(QqResponseException::class.java) { parse("""{"body":{"item_song":[]},"meta":{"nextpage":-1}}""") }
         assertThrows(QqResponseException::class.java) { parse("""{"body":{"item_songlist":{}},"meta":{"nextpage":-1}}""") }
@@ -58,11 +55,10 @@ class SearchParserTest {
     }
 
     @Test fun legacyTotalCanContinueAShortPageAndModernMetadataCanEndAFullPage() {
-        val web = parseQqSearchPage(json("""{"album":{"list":[{}],"totalnum":90}}"""), QqSearchKind.Album,
-            QqSearchCursor(QqSearchSource.Web, 2))
-        assertEquals("Web:3", web.nextCursor)
+        val nested = parseQqSearchPage(json("""{"body":{"album":{"list":[{}],"totalnum":90}}}"""), QqSearchKind.Album, 2)
+        assertEquals("3", nested.nextCursor)
         val lite = parseQqSearchPage(json("""{"body":{"item_album":[${List(20) { "{}" }.joinToString(",")}]},"meta":{"nextpage":-1,"sum":200}}"""),
-            QqSearchKind.Album, QqSearchCursor(QqSearchSource.Lite, 1))
+            QqSearchKind.Album, 1)
         assertEquals(null, lite.nextCursor)
     }
 
@@ -72,6 +68,16 @@ class SearchParserTest {
         assertEquals(-1, parseQqSearchCollection(QqSearchKind.Album, json("""{"mid":"album-mid","title":"Album"}"""))?.trackCount)
         assertEquals("12345", parseQqSearchCollection(QqSearchKind.Playlist,
             json("""{"tid":12345,"dirId":202,"title":"Playlist"}"""))?.id)
+    }
+
+    @Test fun liteAlbumUsesItsLowercaseMidAndDoesNotPresentAPlaceholderZero() {
+        val item = json("""{"id":123,"albummid":"album-mid","name":"Album","song_num":0}""")
+        val album = parseQqSearchCollection(QqSearchKind.Album, item)!!
+        assertEquals("album-mid", album.id)
+        assertEquals("Album", album.title)
+        assertEquals(-1, album.trackCount)
+        assertEquals(13, parseQqSearchCollection(QqSearchKind.Album,
+            json("""{"albummid":"album-mid","name":"Album","song_num":13}"""))?.trackCount)
     }
 
     @Test fun onlyOfficialTencentArtworkUrlsAreAccepted() {

@@ -480,7 +480,7 @@ class PlaybackSettingsRobolectricTest {
         assertEquals(listOf(song.id), cache.items.single().library!!.liked.map(Track::id))
     }
 
-    @Test fun failedSearchPageKeepsResultsAndRetriesTheSameSourceAndPage() = runBlocking {
+    @Test fun failedSearchPageKeepsResultsAndRetriesTheSamePage() = runBlocking {
         val vm = viewModel()
         val calls = CopyOnWriteArrayList<String>()
         val secondId = "003OUlho2HcRHC"

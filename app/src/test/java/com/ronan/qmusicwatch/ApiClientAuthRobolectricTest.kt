@@ -43,7 +43,7 @@ class ApiClientAuthRobolectricTest {
     private val otherCookie = "uin=o67890; qqmusic_uin=67890; qm_keyst=other-account-key"
     private val track = Track("00485V8K4InqbZ", "Synthetic song", numericId = 42, mediaMid = "media-mid")
 
-    private data class Call(val request: Request, val key: String, val body: JsonObject) {
+    private data class Call(val request: Request, val key: String, val body: JsonObject, val comm: JsonObject) {
         val method get() = body["method"]!!.jsonPrimitive.content
         val param get() = body["param"]!!.jsonObject
     }
@@ -58,7 +58,7 @@ class ApiClientAuthRobolectricTest {
             val request = chain.request()
             val payload = Json.parseToJsonElement(Buffer().apply { request.body!!.writeTo(this) }.readUtf8()).jsonObject
             val key = payload.keys.single { it != "comm" }
-            respond(Call(request, key, payload[key]!!.jsonObject))
+            respond(Call(request, key, payload.getValue(key).jsonObject, payload.getValue("comm").jsonObject))
         }.build()
         client.javaClass.getDeclaredField("http").apply { isAccessible = true }.set(client, http)
         return client
@@ -82,6 +82,57 @@ class ApiClientAuthRobolectricTest {
 
     private fun confirmedLike() = buildJsonObject {
         put("m_fan", buildJsonObject { put(track.id, true) })
+    }
+
+    @Test fun publicSearchUsesTheSameGuestProtocolEvenWhenSignedIn() = runBlocking {
+        val query = "测试歌名 ".repeat(14).trim()
+        for (cookie in listOf(staleCookie, null)) {
+            val requests = mutableListOf<Pair<String, String>>()
+            val client = api(AtomicReference(cookie), persist = { _, _ -> error("Search must not refresh credentials") }) { call ->
+                assertEquals("u.y.qq.com", call.request.url.host)
+                assertEquals("DoSearchForQQMusicLite", call.method)
+                assertEquals("tmeLoginType=-1", call.request.header("Cookie"))
+                assertEquals("qqmusiclight", call.comm.getValue("tmeAppID").jsonPrimitive.content)
+                assertFalse("authst" in call.comm)
+                assertEquals(query, call.param.getValue("query").jsonPrimitive.content)
+                val type = call.param.getValue("search_type").jsonPrimitive.content
+                val page = call.param.getValue("page_num").jsonPrimitive.content
+                requests += type to page
+                val bucket = when (type) {
+                    "7" -> if (page == "1") """"item_song":[{"mid":"fixture-song1","title":"First"}]"""
+                        else """"item_song":[{"mid":"fixture-song2","title":"Second"}]"""
+                    "1" -> """"singer":[{"singerMID":"fixture-artist","singerName":"Artist"}]"""
+                    "2" -> """"item_album":[{"albummid":"fixture-album","name":"Album","song_num":0}]"""
+                    "3" -> """"item_songlist":[{"dissid":"7039749142","dissname":"Playlist","songnum":99}]"""
+                    else -> error("Unexpected search type: $type")
+                }
+                val next = if (type == "7" && page == "1") 2 else -1
+                reply(call, data = Json.parseToJsonElement("""{"body":{$bucket},"meta":{"nextpage":$next}}""").jsonObject)
+            }
+            val first = client.searchTracks(query)
+            assertEquals("fixture-song1", first.items.single().id)
+            assertEquals("2", first.nextCursor)
+            val second = client.searchTracks(query, first.nextCursor)
+            assertEquals("fixture-song2", second.items.single().id)
+            assertNull(second.nextCursor)
+            assertEquals("fixture-artist", client.searchCollections("artist", query).items.single().id)
+            val album = client.searchCollections("album", query).items.single()
+            assertEquals("fixture-album", album.id)
+            assertEquals(-1, album.trackCount)
+            assertEquals("7039749142", client.searchCollections("playlist", query).items.single().id)
+            assertEquals(listOf("7" to "1", "7" to "2", "1" to "1", "2" to "1", "3" to "1"), requests)
+        }
+    }
+
+    @Test fun aRejectedSearchDoesNotRenewLoginOrRetryOnTheBrokenLegacyRoute() {
+        val methods = mutableListOf<String>()
+        val client = api(AtomicReference(staleCookie)) { call ->
+            methods += call.method
+            reply(call, code = 2001)
+        }
+        val failure = assertThrows(QqBusinessException::class.java) { runBlocking { client.searchTracks("测试歌名") } }
+        assertEquals(2001, failure.businessCode)
+        assertEquals(listOf("DoSearchForQQMusicLite"), methods)
     }
 
     @Test fun normalizedWriteCookiesRefreshAndPersistAgainstTheRawSession() = runBlocking {

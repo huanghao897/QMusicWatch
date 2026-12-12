@@ -30,3 +30,12 @@ Verify the APK identity, original signer, unchanged version and non-debuggable b
 - Never persist real account fixtures, copy GPL source, bypass an entitlement, or repeat a possibly executed write after an ambiguous failure.
 
 Verified: 358 Android JVM/Robolectric tests, Release lint, and the original-signer 0.9.16 (46) APK. Physical-watch and authorized QQ/WeChat account verification remain open.
+
+## Search repair (2026-12-12)
+
+The existing signed-in search attached the playback profile to a Lite search.
+The legacy song/album fallback returned HTTP 500 in live checks. Use the
+verified public Lite search for all four categories, regardless of sign-in,
+without sending account credentials. Respect its next-page metadata.
+Album results use the lowercase `albummid` field; treat the observed
+`song_num: 0` placeholder as unknown until detail supplies a count.

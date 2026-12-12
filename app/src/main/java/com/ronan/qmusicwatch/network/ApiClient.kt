@@ -822,49 +822,27 @@ class ApiClient(
         parse: (JsonObject) -> T?,
     ): Pair<List<T>, String?> {
         require(query.isNotBlank() && query.length <= 100) { "搜索内容无效" }
-        suspend fun fetch(position: QqSearchCursor): Pair<List<T>, String?> {
-            val page = position.page
-            val data = when (position.source) {
-                QqSearchSource.Web -> webSearch(query, page, if (kind == QqSearchKind.Album) 8 else 0)
-                QqSearchSource.Desktop -> api(
-                    "music.search.SearchCgiService", "DoSearchForQQMusicDesktop",
-                    obj("remoteplace" to "txt.yqq.center", "search_type" to kind.code, "query" to query,
-                        "page_num" to page, "num_per_page" to QQ_SEARCH_PAGE_SIZE, "grp" to 1),
-                )
-                QqSearchSource.Lite -> {
-                    val session = cookie().orEmpty()
-                    val anonymous = session.isBlank()
-                    val comm = if (anonymous) obj("ct" to 11, "cv" to "1003006", "v" to "1003006",
-                        "tmeAppID" to "qqmusiclight", "nettype" to "NETWORK_WIFI", "udid" to "0", "uid" to "0")
-                    else playbackComm(android = true)
-                    post(
-                        comm, "music.search.SearchCgiService", "DoSearchForQQMusicLite",
-                        obj("search_id" to (100_000_000_000_000_000L + random.nextLong().ushr(1) % 900_000_000_000_000_000L).toString(),
-                            "remoteplace" to "search.android.keyboard", "query" to query,
-                            "search_type" to if (anonymous && kind == QqSearchKind.Track) 7 else kind.code,
-                            "num_per_page" to QQ_SEARCH_PAGE_SIZE, "page_num" to page,
-                            "highlight" to 0, "nqc_flag" to 0, "page_id" to 1, "grp" to 1),
-                        requestCookie = session.takeIf(String::isNotBlank), normalizeRequestCookie = !anonymous,
-                    )
-                }
-            }
-            val result = parseQqSearchPage(data, kind, position)
-            val items = result.items.mapNotNull { (it as? JsonObject)?.let(parse) }
-            if (result.items.isNotEmpty() && items.isEmpty()) {
-                throw QqResponseException("QQ 音乐搜索条目无法识别，请重试")
-            }
-            return items to result.nextCursor
+        val page = cursor?.let {
+            it.toIntOrNull()?.takeIf { number -> number > 1 } ?: throw QqResponseException("无效的搜索分页")
+        } ?: 1
+        // Catalog search is public. Keep its profile stable across login and
+        // pagination, and never attach the user's playback credential.
+        val data = post(
+            obj("ct" to 11, "cv" to "1003006", "v" to "1003006", "tmeAppID" to "qqmusiclight",
+                "nettype" to "NETWORK_WIFI", "udid" to "0", "uid" to "0"),
+            "music.search.SearchCgiService", "DoSearchForQQMusicLite",
+            obj("search_id" to (100_000_000_000_000_000L + random.nextLong().ushr(1) % 900_000_000_000_000_000L).toString(),
+                "remoteplace" to "search.android.keyboard", "query" to query, "search_type" to kind.guestType,
+                "num_per_page" to QQ_SEARCH_PAGE_SIZE, "page_num" to page,
+                "highlight" to 0, "nqc_flag" to 0, "page_id" to 1, "grp" to 1),
+            requestCookie = null,
+        )
+        val result = parseQqSearchPage(data, kind, page)
+        val items = result.items.mapNotNull { (it as? JsonObject)?.let(parse) }
+        if (result.items.isNotEmpty() && items.isEmpty()) {
+            throw QqResponseException("QQ 音乐搜索条目无法识别，请重试")
         }
-        // Once the first page chooses a source, later pages must stay on it.
-        if (cursor != null) return fetch(QqSearchCursor.decode(cursor))
-        if (query.length <= 60) try {
-            return fetch(QqSearchCursor(QqSearchSource.Lite, 1))
-        } catch (error: Exception) {
-            if (error !is QqResponseException && error !is QqBusinessException) throw error
-            AppLog.write("SEARCH", "lite unavailable ${error.javaClass.simpleName}; using compatibility search")
-        }
-        val fallback = if (kind == QqSearchKind.Track || kind == QqSearchKind.Album) QqSearchSource.Web else QqSearchSource.Desktop
-        return fetch(QqSearchCursor(fallback, 1))
+        return items to result.nextCursor
     }
 
     suspend fun lyrics(id: String): LyricsData = withContext(Dispatchers.IO) {
@@ -1292,12 +1270,6 @@ class ApiClient(
         }
     }
 
-    private suspend fun webSearch(query: String, page: Int, type: Int): JsonObject {
-        val result = legacySearch(query, page, type)
-        requireQqDataSuccess(result, "搜索")
-        return result["data"] as? JsonObject ?: throw QqResponseException("QQ 音乐搜索响应无效")
-    }
-
     internal suspend fun trackQualityFiles(mid: String): Map<String, Boolean> = withContext(Dispatchers.IO) {
         qqTrackQualityFiles(trackDetailItem(mid))
     }
@@ -1468,18 +1440,6 @@ class ApiClient(
         }
     }
 
-    private suspend fun legacySearch(query: String, page: Int, type: Int): JsonObject {
-        val url = "https://$QQ_LEGACY_HOST/".toHttpUrl().newBuilder().apply {
-            addPathSegments("soso/fcgi-bin/search_for_qq_cp")
-            addQueryParameter("format", "json")
-            addQueryParameter("p", page.toString())
-            addQueryParameter("n", QQ_SEARCH_PAGE_SIZE.toString())
-            addQueryParameter("t", type.toString())
-            addQueryParameter("w", query)
-        }.build()
-        return legacyGet(url, "search")
-    }
-
     private suspend fun legacyProfile(): JsonObject {
         val id = accountId()
         require(id.matches(Regex("\\d{1,24}"))) { "账号标识无效" }
@@ -1494,10 +1454,10 @@ class ApiClient(
             .addQueryParameter("cid", "205360838")
             .addQueryParameter("reqfrom", "1")
             .build()
-        return legacyGet(url, "profile", cookie())
+        return legacyProfileGet(url, cookie())
     }
 
-    private suspend fun legacyGet(url: okhttp3.HttpUrl, operation: String, requestCookie: String? = null): JsonObject {
+    private suspend fun legacyProfileGet(url: okhttp3.HttpUrl, requestCookie: String?): JsonObject {
         fun execute(): JsonObject {
             val builder = Request.Builder().url(url)
                 .header("Accept", "application/json")
@@ -1509,7 +1469,7 @@ class ApiClient(
                 if (!response.isSuccessful) {
                     throw QqHttpException(
                         response.code,
-                        "QQ 音乐${if (operation == "profile") "资料" else "搜索"}接口响应 ${response.code}",
+                        "QQ 音乐资料接口响应 ${response.code}",
                         response.header("Retry-After")?.toLongOrNull()?.times(1_000L) ?: 0L,
                     )
                 }
@@ -1524,7 +1484,7 @@ class ApiClient(
         } catch (error: Throwable) {
             if (!isRecoverableQqReadFailure(error)) throw error
             val delayMs = qqReadRetryDelayMs(error)
-            AppLog.write("API", "legacy/$operation transient=${error.javaClass.simpleName} retry=1 delay_ms=$delayMs")
+            AppLog.write("API", "legacy/profile transient=${error.javaClass.simpleName} retry=1 delay_ms=$delayMs")
             delay(delayMs)
             execute()
         }
